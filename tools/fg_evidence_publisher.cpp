@@ -1,26 +1,20 @@
 // Fairness Governor - evidence publisher (and adversarial transport driver).
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
+#include <charconv>
 #include <chrono>
-#include <cstdlib>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
+#include "fairness_governor/core/entropy.hpp"
 #include "fairness_governor/fairness_governor.hpp"
-
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -37,98 +31,64 @@ using namespace fairness_governor;
   return true;
 }
 
-/// Sends arbitrary bytes on a raw socket, used for the malformed-traffic modes.
-void raw_send(const std::string& host, std::uint16_t port, const std::uint8_t* data,
-              std::size_t size) {
-#ifdef _WIN32
-  WSADATA wsa {};
-  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-    std::cerr << "WSAStartup failed\n";
-    return;
-  }
-  SOCKET handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (handle == INVALID_SOCKET) {
-    return;
-  }
-  sockaddr_in address {};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  inet_pton(AF_INET, host.c_str(), &address.sin_addr);
-  if (::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-    closesocket(handle);
-    return;
-  }
-  std::size_t offset = 0;
-  while (offset < size) {
-    const int sent = ::send(handle, reinterpret_cast<const char*>(data + offset),
-                            static_cast<int>(size - offset), 0);
-    if (sent <= 0) {
-      break;
-    }
-    offset += static_cast<std::size_t>(sent);
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  closesocket(handle);
-#else
-  const int handle = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (handle < 0) {
-    return;
-  }
-  sockaddr_in address {};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  inet_pton(AF_INET, host.c_str(), &address.sin_addr);
-  if (::connect(handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-    ::close(handle);
-    return;
-  }
-  std::size_t offset = 0;
-  while (offset < size) {
-    const ssize_t sent = ::send(handle, data + offset, size - offset, 0);
-    if (sent <= 0) {
-      break;
-    }
-    offset += static_cast<std::size_t>(sent);
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  ::close(handle);
-#endif
+/// Reads a whole decimal number: no sign, no blanks, nothing behind it.
+template <class T>
+[[nodiscard]] bool parse_number(const std::string& text, T& out) {
+  const char* const end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, out);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
+/// Writes the rest of the output. A publisher whose report is lost did not succeed.
+[[nodiscard]] int finish(int code) {
+  std::cout.flush();
+  return code == 0 && !std::cout ? 5 : code;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string host = "127.0.0.1";
+  std::string host;
   std::string scenario_path;
-  std::uint32_t port = 0;
+  std::uint16_t port = 0;
   std::uint64_t epoch_value = 0;
   std::uint64_t publisher_value = 0;
-  std::string mode = "normal";
+  std::string mode;
   bool announce_split = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    if (argument == "--host" && i + 1 < argc) {
+    bool number_ok = true;
+    if (argument == "--host" && i + 1 < argc && host.empty()) {
       host = argv[++i];
-    } else if (argument == "--port" && i + 1 < argc) {
-      port = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-    } else if (argument == "--epoch" && i + 1 < argc) {
-      epoch_value = std::strtoull(argv[++i], nullptr, 10);
-    } else if (argument == "--publisher" && i + 1 < argc) {
-      publisher_value = std::strtoull(argv[++i], nullptr, 10);
-    } else if (argument == "--scenario" && i + 1 < argc) {
+    } else if (argument == "--port" && i + 1 < argc && port == 0) {
+      number_ok = parse_number(argv[++i], port) && port != 0;
+    } else if (argument == "--epoch" && i + 1 < argc && epoch_value == 0) {
+      number_ok = parse_number(argv[++i], epoch_value) && epoch_value != 0;
+    } else if (argument == "--publisher" && i + 1 < argc && publisher_value == 0) {
+      number_ok = parse_number(argv[++i], publisher_value) && publisher_value != 0;
+    } else if (argument == "--scenario" && i + 1 < argc && scenario_path.empty()) {
       scenario_path = argv[++i];
-    } else if (argument == "--mode" && i + 1 < argc) {
+    } else if (argument == "--mode" && i + 1 < argc && mode.empty()) {
       mode = argv[++i];
+      if (mode != "normal" && mode != "split" && mode != "short" && mode != "badsum" &&
+          mode != "shutdown" && mode != "oversize") {
+        std::cerr << "unknown mode: " << mode << "\n";
+        return 2;
+      }
     } else if (argument == "--announce-split") {
       announce_split = true;
     } else {
-      std::cerr << "unknown option: " << argument << "\n";
+      std::cerr << "unknown, repeated or incomplete option: " << argument << "\n";
+      return 2;
+    }
+    if (!number_ok) {
+      std::cerr << argument << " requires a number in range: " << argv[i] << "\n";
       return 2;
     }
   }
   if (port == 0 || epoch_value == 0 || publisher_value == 0) {
     std::cerr << "usage: fg_evidence_publisher --port <n> --epoch <n> --publisher <n>"
-                 " [--scenario <file>] [--mode normal|split|short|badsum|shutdown|oversize]\n";
+                 " [--host <ipv4>] [--scenario <file>] [--mode normal|split|short|badsum|shutdown|oversize]\n";
     return 2;
   }
 
@@ -167,17 +127,74 @@ int main(int argc, char** argv) {
     } else if (mode == "short") {
       frame.resize(frame.size() / 2);
     } else {
-      store_le<std::uint32_t>(frame.data() + 12, kMaxFramePayloadBytes);
+      store_le<std::uint32_t>(frame.data() + 12, kMaxFramePayloadBytes + 1);
     }
-    raw_send(host, static_cast<std::uint16_t>(port), frame.data(), frame.size());
+    Result<std::unique_ptr<RawLinkSession>> raw = RawLinkSession::connect(host, port);
+    if (!raw.ok()) {
+      std::cerr << "connect failed: " << raw.status().to_string() << "\n";
+      return 3;
+    }
+    const Status sent = raw.value()->send_raw(frame);
+    if (!sent.ok()) {
+      std::cerr << "send failed: " << sent.to_string() << "\n";
+      return 4;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    raw.value()->close();
     std::cout << "FG-PUB-RAW mode=" << mode << " bytes=" << frame.size() << "\n";
+    return finish(0);
+  }
+
+  if (mode == "split") {
+    // Handshake, write a partial frame header on that connection, then block. The
+    // parent kills this process mid-frame, which is exactly the truncation the
+    // server must reject.
+    Result<std::unique_ptr<RawLinkSession>> raw = RawLinkSession::connect(host, port);
+    if (!raw.ok()) {
+      std::cerr << "connect failed: " << raw.status().to_string() << "\n";
+      return 3;
+    }
+    FrameHeader header;
+    header.kind = FrameKind::Hello;
+    header.epoch = epoch;
+    header.publisher = publisher;
+    header.publisher_boot = make_boot_id();
+    header.publisher_ordinal = 1;
+    HelloAck granted;
+    Status status = raw.value()->send_raw(encode_frame(header, ByteBuffer{}));
+    if (status.ok()) {
+      const Result<ByteBuffer> answer = raw.value()->receive();
+      status = answer.ok() ? decode_hello_ack(answer.value(), granted) : answer.status();
+    }
+    if (status.ok() && !granted.accepted()) {
+      status = Status(granted.code, granted.detail);
+    }
+    std::cout << "FG-PUB-HANDSHAKE status=" << to_string(status.code())
+              << " session=" << granted.session_id << "\n";
+    if (!status.ok()) {
+      return finish(3);
+    }
+    header.kind = FrameKind::Evidence;
+    header.session_id = granted.session_id;
+    header.sequence = 1;
+    ByteBuffer half = encode_frame(header, ByteBuffer{});
+    half.resize(kFrameHeaderSize / 2);
+    status = raw.value()->send_raw(half);
+    if (!status.ok()) {
+      std::cerr << "send failed: " << status.to_string() << "\n";
+      return 4;
+    }
+    if (announce_split) {
+      std::cout << "FG-PUB-SPLIT bytes=" << half.size() << "\n";
+    }
     std::cout.flush();
+    std::this_thread::sleep_for(std::chrono::hours(24));
     return 0;
   }
 
   LinkClientOptions options;
   options.host = host;
-  options.port = static_cast<std::uint16_t>(port);
+  options.port = port;
   options.epoch = epoch;
   options.publisher = publisher;
   HelloAck ack;
@@ -186,8 +203,7 @@ int main(int argc, char** argv) {
   if (!connected.ok()) {
     std::cout << "FG-PUB-HANDSHAKE status=" << to_string(connected.code()) << " detail=\""
               << connected.status().detail() << "\"\n";
-    std::cout.flush();
-    return 3;
+    return finish(3);
   }
   std::cout << "FG-PUB-HANDSHAKE status=OK session=" << ack.session_id << "\n";
   std::cout.flush();
@@ -196,28 +212,8 @@ int main(int argc, char** argv) {
   if (mode == "shutdown") {
     const Status sent = client->goodbye(true);
     std::cout << "FG-PUB-GOODBYE status=" << to_string(sent.code()) << "\n";
-    std::cout.flush();
     client->close();
-    return sent.ok() ? 0 : 4;
-  }
-
-  if (mode == "split") {
-    // Write a partial frame header and then block. The parent kills this
-    // process mid-frame, which is exactly the truncation the server must reject.
-    FrameHeader header;
-    header.kind = FrameKind::Evidence;
-    header.session_id = client->session_id();
-    header.epoch = epoch;
-    header.publisher = publisher;
-    header.sequence = client->next_sequence();
-    const ByteBuffer full = encode_frame(header, ByteBuffer{});
-    raw_send(host, static_cast<std::uint16_t>(port), full.data(), kFrameHeaderSize / 2);
-    if (announce_split) {
-      std::cout << "FG-PUB-SPLIT bytes=" << (kFrameHeaderSize / 2) << "\n";
-      std::cout.flush();
-    }
-    std::this_thread::sleep_for(std::chrono::hours(24));
-    return 0;
+    return finish(sent.ok() ? 0 : 4);
   }
 
   std::size_t accepted = 0;
@@ -248,5 +244,5 @@ int main(int argc, char** argv) {
   std::cout.flush();
   (void)client->goodbye(false);
   client->close();
-  return 0;
+  return finish(rejected == 0 ? 0 : 4);
 }

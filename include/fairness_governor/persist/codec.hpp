@@ -29,7 +29,8 @@ namespace fairness_governor::codec {
 [[nodiscard]] ByteBuffer encode_evidence(const EvidenceSnapshot& snapshot);
 [[nodiscard]] Status decode_evidence(const ByteBuffer& bytes, EvidenceSnapshot& out);
 
-/// Deterministic digest of a decision's authoritative content.
+/// Deterministic digest of a decision's content: every field except the
+/// governor's incarnation and the digest itself.
 [[nodiscard]] std::uint64_t decision_digest(const FairnessDecision& decision);
 
 /// Deterministic digest of a policy's authoritative content.

@@ -4,6 +4,7 @@
 #include "fairness_governor/link/frame.hpp"
 
 #include <algorithm>
+#include <array>
 
 #include "fairness_governor/core/checked.hpp"
 
@@ -65,19 +66,29 @@ void write_header(std::uint8_t* out, const FrameHeader& header) {
   store_le<std::uint64_t>(out + kOffsetSequence, header.sequence);
 }
 
+/// Status codes have gaps: only a value this version can name is a status.
+[[nodiscard]] bool known_status(std::uint16_t raw) noexcept {
+  return to_string(static_cast<StatusCode>(raw)) != "UNKNOWN_STATUS";
+}
+
+/// The reader refuses a longer detail and would lose the whole acknowledgement.
+[[nodiscard]] std::string bounded_detail(const std::string& detail) {
+  return detail.substr(0, kMaxFrameDetailBytes);
+}
+
 }  // namespace
 
 ByteBuffer encode_frame(const FrameHeader& header, const ByteBuffer& payload) {
-  ByteBuffer frame(kFrameHeaderSize + payload.size(), 0);
   FrameHeader effective = header;
   effective.payload_length = static_cast<std::uint32_t>(payload.size());
-  write_header(frame.data(), effective);
-  if (!payload.empty()) {
-    std::copy(payload.begin(), payload.end(), frame.begin() + kFrameHeaderSize);
-  }
-  const std::uint64_t checksum =
-      frame_checksum(frame.data(), frame.data() + kFrameHeaderSize, payload.size());
-  store_le<std::uint64_t>(frame.data() + kOffsetChecksum, checksum);
+  std::array<std::uint8_t, kFrameHeaderSize> head{};
+  write_header(head.data(), effective);
+  store_le<std::uint64_t>(head.data() + kOffsetChecksum,
+                          frame_checksum(head.data(), payload.data(), payload.size()));
+  ByteBuffer frame;
+  frame.reserve(head.size() + payload.size());
+  frame.insert(frame.end(), head.begin(), head.end());
+  frame.insert(frame.end(), payload.begin(), payload.end());
   return frame;
 }
 
@@ -164,7 +175,7 @@ ByteBuffer encode_hello_ack(const HelloAck& ack) {
   writer.u64(ack.policy_id.value());
   writer.u64(ack.policy_generation.value());
   writer.u64(ack.accounting_generation);
-  writer.blob(ack.detail);
+  writer.blob(bounded_detail(ack.detail));
   return buffer;
 }
 
@@ -190,7 +201,7 @@ Status decode_hello_ack(const ByteBuffer& bytes, HelloAck& out) {
   if (!ok || !reader.empty()) {
     return Status(StatusCode::FrameInvalid, "hello acknowledgement is malformed");
   }
-  if (code > static_cast<std::uint16_t>(StatusCode::Busy)) {
+  if (!known_status(code)) {
     return Status(StatusCode::FrameInvalid, "hello acknowledgement carries an unknown status");
   }
   ack.code = static_cast<StatusCode>(code);
@@ -206,7 +217,7 @@ ByteBuffer encode_evidence_ack(const EvidenceAck& ack) {
   writer.u64(ack.generation.value());
   writer.u64(ack.accounting_generation);
   writer.u8(ack.disposition);
-  writer.blob(ack.detail);
+  writer.blob(bounded_detail(ack.detail));
   return buffer;
 }
 
@@ -225,8 +236,12 @@ Status decode_evidence_ack(const ByteBuffer& bytes, EvidenceAck& out) {
   if (!ok || !reader.empty()) {
     return Status(StatusCode::FrameInvalid, "evidence acknowledgement is malformed");
   }
-  if (code > static_cast<std::uint16_t>(StatusCode::Busy)) {
+  if (!known_status(code)) {
     return Status(StatusCode::FrameInvalid, "evidence acknowledgement carries an unknown status");
+  }
+  if (ack.disposition > 1) {
+    return Status(StatusCode::FrameInvalid,
+                  "evidence acknowledgement carries an unknown disposition");
   }
   ack.code = static_cast<StatusCode>(code);
   out = std::move(ack);

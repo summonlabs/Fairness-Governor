@@ -1,10 +1,10 @@
 // Fairness Governor - command line entry point.
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
-#include <cstdio>
-#include <cstdlib>
+#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -49,7 +49,13 @@ void print_usage() {
   request.policy_generation = scenario.policy.generation;
   request.epoch = scenario.epoch;
   if (!scenario.evidence.empty()) {
-    const EvidenceSnapshot& newest = scenario.evidence.back();
+    // Newest means the latest window, wherever it stands in the file, and of two
+    // reports for one window the later generation.
+    const EvidenceSnapshot& newest = *std::max_element(
+        scenario.evidence.begin(), scenario.evidence.end(),
+        [](const EvidenceSnapshot& a, const EvidenceSnapshot& b) {
+          return a.window == b.window ? a.generation < b.generation : a.window < b.window;
+        });
     request.evidence_id = newest.id;
     request.evidence_generation = newest.generation;
     request.window = newest.window;
@@ -59,6 +65,16 @@ void print_usage() {
   request.request_id = 1;
   request.attempt = 0;
   return request;
+}
+
+/// Writes the rest of the output. A command whose result is lost did not succeed.
+[[nodiscard]] int finish() {
+  std::cout.flush();
+  if (!std::cout) {
+    std::cerr << "the output could not be written\n";
+    return 6;
+  }
+  return 0;
 }
 
 void print_recovery(const RecoveryReport& report) {
@@ -83,11 +99,15 @@ int main(int argc, char** argv) {
   }
   if (arguments.empty() || arguments[0] == "--help" || arguments[0] == "-h") {
     print_usage();
-    return 0;
+    return finish();
   }
   if (arguments[0] == "version") {
+    if (arguments.size() > 1) {
+      std::cerr << "version takes no arguments\n";
+      return 2;
+    }
     std::cout << library_name() << " " << version_string() << " by " << vendor_name() << "\n";
-    return 0;
+    return finish();
   }
   const std::string command = arguments[0];
   if (command != "check" && command != "evaluate") {
@@ -97,6 +117,10 @@ int main(int argc, char** argv) {
   }
   if (arguments.size() < 2) {
     std::cerr << "a scenario file is required\n";
+    return 2;
+  }
+  if (command == "check" && arguments.size() > 2) {
+    std::cerr << "check takes one scenario and no options: " << arguments[2] << "\n";
     return 2;
   }
   const std::string scenario_path = arguments[1];
@@ -119,8 +143,12 @@ int main(int argc, char** argv) {
     } else if (argument == "--quiet") {
       quiet = true;
     } else if (argument == "--store") {
-      if (i + 1 >= arguments.size()) {
+      if (i + 1 >= arguments.size() || arguments[i + 1].empty()) {
         std::cerr << "--store requires a directory\n";
+        return 2;
+      }
+      if (!store_path.empty()) {
+        std::cerr << "--store is given twice\n";
         return 2;
       }
       store_path = arguments[++i];
@@ -128,6 +156,11 @@ int main(int argc, char** argv) {
       std::cerr << "unknown option: " << argument << "\n";
       return 2;
     }
+  }
+
+  if (commit && store_path.empty()) {
+    std::cerr << "--commit is durable and requires --store <dir>\n";
+    return 2;
   }
 
   std::string text;
@@ -150,7 +183,12 @@ int main(int argc, char** argv) {
               << " groups=" << scenario.policy.groups.size()
               << " evidence=" << scenario.evidence.size()
               << " request=" << (scenario.has_request ? 1 : 0) << "\n";
-    return 0;
+    return finish();
+  }
+  // Decided before the store is opened: a refused command changes nothing.
+  if (!latest && !scenario.has_request) {
+    std::cerr << "scenario has no request directive; pass --latest to use the newest evidence\n";
+    return 2;
   }
 
   GovernorConfig config;
@@ -173,15 +211,7 @@ int main(int argc, char** argv) {
       return 3;
     }
   }
-  EvaluationRequest request;
-  if (scenario.has_request) {
-    request = scenario.request;
-  } else if (latest) {
-    request = latest_request(scenario);
-  } else {
-    std::cerr << "scenario has no request directive; pass --latest to use the newest evidence\n";
-    return 2;
-  }
+  const EvaluationRequest request = latest ? latest_request(scenario) : scenario.request;
   Result<FairnessDecision> decision = governor->evaluate(request);
   if (!decision.ok()) {
     std::cerr << "evaluation failed: " << decision.status().to_string() << "\n";
@@ -208,5 +238,5 @@ int main(int argc, char** argv) {
     std::cerr << "shutdown failed: " << stopped.to_string() << "\n";
     return 5;
   }
-  return 0;
+  return finish();
 }

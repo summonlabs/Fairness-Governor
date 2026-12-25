@@ -201,6 +201,16 @@ PolicyValidation validate_policy(const FairnessPolicy& policy) {
   }
 
   // --- Weight sums fit the bounded domain -----------------------------------
+  // A group governs the subjects of its whole subtree: a parent that holds only
+  // other groups is valid, a branch without any subject is not.
+  std::vector<std::uint8_t> governs(policy.groups.size(), 0);
+  for (const Subject& subject : policy.subjects) {
+    auto it = group_index.find(subject.group.value());
+    while (it != group_index.end() && governs[it->second] == 0) {
+      governs[it->second] = 1;
+      it = group_index.find(policy.groups[it->second].parent.value());
+    }
+  }
   for (const FairnessGroup& group : policy.groups) {
     std::uint64_t sum = 0;
     for (const FairnessGroup& child : policy.groups) {
@@ -208,7 +218,7 @@ PolicyValidation validate_policy(const FairnessPolicy& policy) {
         return fail(StatusCode::ArithmeticOverflow, "child group weight sum overflows");
       }
     }
-    if (!group_subject_weight_sum(policy, group.id)) {
+    if (governs[group_index.at(group.id.value())] == 0) {
       return fail(StatusCode::PolicyInvalid, "a group has no governed weight");
     }
     sum = 0;

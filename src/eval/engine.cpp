@@ -20,10 +20,12 @@ namespace {
 constexpr std::size_t kMaxNotes = 64;
 constexpr std::size_t kMaxNoteDetail = 192;
 
-/// Groups sort before subjects at the same numeric identity, so tie-breaks are
-/// total and deterministic even when a group and a subject share a raw id.
-[[nodiscard]] std::uint64_t composite_key(bool is_group, std::uint64_t id) noexcept {
-  return is_group ? id : (id | (std::uint64_t{1} << 63));
+/// The value modifier that takes effect: never beyond the bound of the policy.
+[[nodiscard]] std::int32_t clipped_modifier(const FairnessPolicy& policy,
+                                            const Subject& subject) noexcept {
+  const auto bound = static_cast<std::int32_t>(std::min(
+      policy.max_priority_modifier_bps, static_cast<std::uint32_t>(kMaxPriorityModifierBps)));
+  return std::clamp(subject.priority_modifier_bps, -bound, bound);
 }
 
 void add_note(std::vector<DiagnosticNote>& notes, StatusCode code, ReasonCode reason, SubjectId id,
@@ -67,6 +69,12 @@ struct Distributor {
   std::vector<std::uint64_t> subject_base;
   std::vector<std::uint64_t> subject_effective;
   std::vector<std::uint8_t> subject_floor_binding;
+  /// The node of the group that owns each subject.
+  std::vector<std::size_t> subject_node;
+  /// Who competes for the whole: subjects with authority and the groups above
+  /// them. Service that nobody attested entitles nobody.
+  std::vector<std::uint8_t> subject_active;
+  std::vector<std::uint8_t> node_active;
   std::vector<std::size_t> roots;
   PassState base_pass;
   PassState effective_pass;
@@ -120,12 +128,27 @@ struct Distributor {
     subject_base.assign(in_policy.subjects.size(), 0);
     subject_effective.assign(in_policy.subjects.size(), 0);
     subject_floor_binding.assign(in_policy.subjects.size(), 0);
+    subject_node.assign(in_policy.subjects.size(), 0);
     for (std::size_t s = 0; s < in_policy.subjects.size(); ++s) {
       const auto it = by_id.find(in_policy.subjects[s].group.value());
       if (it == by_id.end()) {
         return Status(StatusCode::NotFound, "subject references an unknown fairness group");
       }
       nodes[it->second].child_subjects.push_back(s);
+      subject_node[s] = it->second;
+    }
+
+    // Children compete in identity order, groups before subjects, so a tie never
+    // depends on the order in which the policy lists them.
+    for (GroupNode& node : nodes) {
+      std::sort(node.child_groups.begin(), node.child_groups.end(),
+                [&](std::size_t a, std::size_t b) {
+                  return in_policy.groups[a].id.value() < in_policy.groups[b].id.value();
+                });
+      std::sort(node.child_subjects.begin(), node.child_subjects.end(),
+                [&](std::size_t a, std::size_t b) {
+                  return in_policy.subjects[a].id.value() < in_policy.subjects[b].id.value();
+                });
     }
     roots.clear();
     for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -139,29 +162,55 @@ struct Distributor {
     return Status::success();
   }
 
+  void activate(const std::vector<std::uint8_t>& active) {
+    subject_active = active;
+    node_active.assign(nodes.size(), 0);
+    for (std::size_t s = 0; s < subject_active.size(); ++s) {
+      if (subject_active[s] == 0) {
+        continue;
+      }
+      std::size_t cursor = subject_node[s];
+      node_active[cursor] = 1;
+      while (nodes[cursor].has_parent) {
+        cursor = nodes[cursor].parent_node;
+        node_active[cursor] = 1;
+      }
+    }
+  }
+
+  /// The floor that takes part in the allocation. A policy that does not enforce
+  /// floors entitles by weight alone.
+  [[nodiscard]] std::uint64_t enforced_floor(std::uint64_t floor) const noexcept {
+    return policy->enforce_guarantee_floors ? floor : 0;
+  }
+
   [[nodiscard]] std::vector<AllocationInput> inputs_for(std::size_t node_index,
                                                         bool use_modifier) const {
     const GroupNode& node = nodes[node_index];
     std::vector<AllocationInput> inputs;
     inputs.reserve(node.child_groups.size() + node.child_subjects.size());
     for (const std::size_t child : node.child_groups) {
+      if (node_active[child] == 0) {
+        continue;
+      }
       const FairnessGroup& group = policy->groups[child];
       AllocationInput input;
-      input.key = composite_key(true, group.id.value());
+      input.key = inputs.size();
       input.weight = effective_share_weight(group.share_weight, 0);
-      input.floor = group.guarantee_floor;
+      input.floor = enforced_floor(group.guarantee_floor);
       input.obligation_rank = group.obligation_rank;
       inputs.push_back(input);
     }
     for (const std::size_t child : node.child_subjects) {
+      if (subject_active[child] == 0) {
+        continue;
+      }
       const Subject& subject = policy->subjects[child];
       AllocationInput input;
-      input.key = composite_key(false, subject.id.value());
-      input.weight = use_modifier
-                         ? effective_share_weight(subject.share_weight,
-                                                  subject.priority_modifier_bps)
-                         : effective_share_weight(subject.share_weight, 0);
-      input.floor = subject.guarantee_floor;
+      input.key = inputs.size();
+      input.weight = effective_share_weight(
+          subject.share_weight, use_modifier ? clipped_modifier(*policy, subject) : 0);
+      input.floor = enforced_floor(subject.guarantee_floor);
       input.obligation_rank = subject.obligation_rank;
       inputs.push_back(input);
     }
@@ -189,6 +238,9 @@ struct Distributor {
     const GroupNode& node = nodes[node_index];
     std::size_t cursor = 0;
     for (const std::size_t child : node.child_groups) {
+      if (node_active[child] == 0) {
+        continue;
+      }
       if (use_modifier) {
         nodes[child].allocation = result.allocations[cursor];
       } else {
@@ -197,6 +249,9 @@ struct Distributor {
       ++cursor;
     }
     for (const std::size_t child : node.child_subjects) {
+      if (subject_active[child] == 0) {
+        continue;
+      }
       if (use_modifier) {
         subject_effective[child] = result.allocations[cursor];
         subject_floor_binding[child] = result.floor_binding[cursor];
@@ -221,14 +276,22 @@ struct Distributor {
   [[nodiscard]] Status distribute(std::uint64_t whole) {
     std::vector<AllocationInput> root_inputs;
     root_inputs.reserve(roots.size());
+    std::vector<std::size_t> active_roots;
     for (const std::size_t root : roots) {
+      if (node_active[root] == 0) {
+        continue;
+      }
       const FairnessGroup& group = policy->groups[root];
       AllocationInput input;
-      input.key = composite_key(true, group.id.value());
+      input.key = group.id.value();
       input.weight = effective_share_weight(group.share_weight, 0);
-      input.floor = group.guarantee_floor;
+      input.floor = enforced_floor(group.guarantee_floor);
       input.obligation_rank = group.obligation_rank;
       root_inputs.push_back(input);
+      active_roots.push_back(root);
+    }
+    if (active_roots.empty()) {
+      return Status::success();  // nobody has authority, so nothing was attested
     }
     for (int pass_index = 0; pass_index < 2; ++pass_index) {
       const bool use_modifier = pass_index == 1;
@@ -245,17 +308,17 @@ struct Distributor {
           return Status(StatusCode::ArithmeticOverflow, "overcommit shortfall overflows");
         }
       }
-      for (std::size_t r = 0; r < roots.size(); ++r) {
+      for (std::size_t r = 0; r < active_roots.size(); ++r) {
         if (use_modifier) {
-          nodes[roots[r]].allocation = result.allocations[r];
+          nodes[active_roots[r]].allocation = result.allocations[r];
         } else {
-          nodes[roots[r]].base_allocation = result.allocations[r];
+          nodes[active_roots[r]].base_allocation = result.allocations[r];
         }
       }
-      for (std::size_t r = 0; r < roots.size(); ++r) {
+      for (const std::size_t root : active_roots) {
         const std::uint64_t root_whole =
-            use_modifier ? nodes[roots[r]].allocation : nodes[roots[r]].base_allocation;
-        const Status status = scatter(roots[r], root_whole, use_modifier, pass);
+            use_modifier ? nodes[root].allocation : nodes[root].base_allocation;
+        const Status status = scatter(root, root_whole, use_modifier, pass);
         if (!status.ok()) {
           return status;
         }
@@ -287,18 +350,112 @@ struct Distributor {
     }
   }
 
-  /// True when the group or any of its descendants is a protected obligation.
-  [[nodiscard]] bool subtree_has_protected(std::size_t node_index) const {
-    const FairnessGroup& group = policy->groups[node_index];
-    if (group.protected_obligation) {
-      return true;
-    }
-    for (const std::size_t child : nodes[node_index].child_groups) {
-      if (subtree_has_protected(child)) {
-        return true;
+};
+
+/// Keeps a corrective plan above the protected floor of every group. A group that
+/// is a protected obligation may give away, net, only what it was served above its
+/// floor; a transfer between two of its own members does not change its service.
+/// Magnitudes stay far below 2^63: at most kMaxSubjects * kMaxServiceUnits.
+struct GroupObligations {
+  const Distributor& tree;
+  std::vector<std::int64_t> headroom;
+  /// Supply inside each group, less the demand already funded inside it.
+  std::vector<std::int64_t> offered;
+  /// The part of `offered` that may leave the group.
+  std::vector<std::int64_t> exported;
+  /// Units that may still be drawn from each group in the reduction step.
+  std::vector<std::int64_t> drawable;
+  std::int64_t available{0};
+
+  /// `reducible` holds the units each subject may give up.
+  GroupObligations(const Distributor& distributor, const std::vector<std::uint64_t>& reducible)
+      : tree(distributor),
+        headroom(distributor.nodes.size(), INT64_MAX),
+        offered(distributor.nodes.size(), 0),
+        exported(distributor.nodes.size(), 0) {
+    std::vector<std::size_t> deepest_first(tree.nodes.size());
+    std::iota(deepest_first.begin(), deepest_first.end(), std::size_t{0});
+    std::sort(deepest_first.begin(), deepest_first.end(), [&](std::size_t a, std::size_t b) {
+      return tree.nodes[a].depth != tree.nodes[b].depth ? tree.nodes[a].depth > tree.nodes[b].depth
+                                                        : a < b;
+    });
+    for (const std::size_t index : deepest_first) {
+      const Distributor::GroupNode& node = tree.nodes[index];
+      const FairnessGroup& group = tree.policy->groups[index];
+      if (group.protected_obligation) {
+        headroom[index] = node.served > group.guarantee_floor
+                              ? static_cast<std::int64_t>(node.served - group.guarantee_floor)
+                              : 0;
+      }
+      for (const std::size_t child : node.child_subjects) {
+        offered[index] += static_cast<std::int64_t>(reducible[child]);
+      }
+      exported[index] = std::min(headroom[index], offered[index]);
+      if (node.has_parent) {
+        offered[node.parent_node] += exported[index];
+      } else {
+        available += exported[index];
       }
     }
-    return false;
+    drawable = headroom;
+  }
+
+  /// Funds up to `demand` units for a member of `node` and returns the amount.
+  [[nodiscard]] std::uint64_t fund(std::size_t node, std::uint64_t demand) {
+    std::int64_t reach = available;
+    for (std::size_t cursor = node;; cursor = tree.nodes[cursor].parent_node) {
+      reach += offered[cursor] - exported[cursor];
+      if (!tree.nodes[cursor].has_parent) {
+        break;
+      }
+    }
+    const std::int64_t granted = std::min(reach, static_cast<std::int64_t>(demand));
+    std::int64_t units = granted;
+    for (std::size_t cursor = node;; cursor = tree.nodes[cursor].parent_node) {
+      const std::int64_t before = exported[cursor];
+      offered[cursor] -= units;
+      exported[cursor] = std::min(headroom[cursor], offered[cursor]);
+      units = before - exported[cursor];
+      if (!tree.nodes[cursor].has_parent) {
+        break;
+      }
+    }
+    available -= units;
+    return static_cast<std::uint64_t>(granted);
+  }
+
+  /// Reducible units that the group's own obligation keeps inside it.
+  [[nodiscard]] std::uint64_t withheld(std::size_t node) const {
+    return static_cast<std::uint64_t>(offered[node] - exported[node]);
+  }
+
+  /// Service given to a member of `node` may be drawn from the group again.
+  void augmented(std::size_t node, std::uint64_t units) {
+    move_drawable(node, static_cast<std::int64_t>(units));
+  }
+
+  /// Draws up to `wanted` units from a member of `node` and returns the amount.
+  [[nodiscard]] std::uint64_t draw(std::size_t node, std::uint64_t wanted) {
+    std::int64_t units = static_cast<std::int64_t>(wanted);
+    for (std::size_t cursor = node;; cursor = tree.nodes[cursor].parent_node) {
+      units = std::min(units, drawable[cursor]);
+      if (!tree.nodes[cursor].has_parent) {
+        break;
+      }
+    }
+    move_drawable(node, -units);
+    return static_cast<std::uint64_t>(units);
+  }
+
+  void move_drawable(std::size_t node, std::int64_t units) {
+    for (std::size_t cursor = node;; cursor = tree.nodes[cursor].parent_node) {
+      if (headroom[cursor] != INT64_MAX) {
+        drawable[cursor] += units;
+      }
+      if (!tree.nodes[cursor].has_parent) {
+        break;
+      }
+    }
   }
 };
 
@@ -522,6 +679,9 @@ Result<AllocationResult> allocate_whole(const std::vector<AllocationInput>& chil
     return Status(StatusCode::Internal, "allocation did not close over the whole");
   }
 
+  // Floors that fill the rounding residue as well still fit into the whole.
+  result.overcommit = result.overcommit_shortfall > 0;
+
   result.allocations = std::move(allocation);
   return result;
 }
@@ -541,14 +701,19 @@ struct SubjectPlan {
   std::uint64_t group_entitlement{0};
   bool floor_binding{false};
   std::uint64_t this_window_deficit{0};
+  /// Service still owed after this window: recognized deficit plus carried debt.
   std::uint64_t effective_deficit{0};
   std::uint64_t surplus{0};
+  /// Surplus left after this window's surplus repaid carried debt.
+  std::uint64_t recognized_surplus{0};
   std::int64_t deviation{0};
   std::uint32_t unserved_streak{0};
   std::uint32_t below_floor_streak{0};
   bool starving{false};
   bool cooling{false};
   std::uint64_t demand{0};
+  /// The part of the demand that supply can reach past every obligation.
+  std::uint64_t fundable{0};
   std::uint64_t reducible{0};
   std::uint64_t withheld{0};
   std::uint64_t augment{0};
@@ -702,8 +867,13 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     }
   }
 
+  if (failure_reason == ReasonCode::EvidenceStaleEpoch && !request.allow_stale_result) {
+    return Status(failure_code, "the request or its evidence belongs to another fabric epoch");
+  }
+
   const std::size_t subject_count = policy.subjects.size();
   std::vector<SubjectPlan> plans(subject_count);
+  std::vector<std::uint64_t> ungoverned;
 
   if (!global_ok) {
     for (std::size_t i = 0; i < subject_count; ++i) {
@@ -728,6 +898,8 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
         plan.reason = ReasonCode::EvidenceAbsent;
         continue;
       }
+      plan.observed_priority = observation->priority;
+      plan.observed_qos = observation->qos;
       if (observation->generation != subject.generation) {
         plan.outcome = Outcome::Stale;
         plan.reason = ReasonCode::SubjectGenerationMismatch;
@@ -753,36 +925,53 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
       plan.outcome = Outcome::Fair;
       plan.reason = ReasonCode::WithinFairBand;
       plan.served = observation->served_units;
-      plan.observed_priority = observation->priority;
-      plan.observed_qos = observation->qos;
     }
     for (const SubjectObservation& observation : evidence.observations) {
       if (governed_subjects.find(observation.id.value()) == governed_subjects.end()) {
-        add_note(decision.notes, StatusCode::NotFound, ReasonCode::None, observation.id,
-                 "evidence names a subject that the policy does not govern; ignored");
+        ungoverned.push_back(observation.id.value());
       }
     }
   }
 
   // --- Whole to distribute ---------------------------------------------------
   std::uint64_t whole = 0;
+  bool authority_complete = global_ok;
   {
     std::vector<std::uint64_t> served(subject_count, 0);
+    std::vector<std::uint8_t> active(subject_count, 0);
     for (std::size_t i = 0; i < subject_count; ++i) {
       served[i] = plans[i].has_authority ? plans[i].served : 0;
+      active[i] = plans[i].has_authority ? 1 : 0;
+      authority_complete = authority_complete && plans[i].has_authority;
       if (!checked_add(whole, served[i], whole)) {
         return Status(StatusCode::ArithmeticOverflow, "total observed service overflows");
       }
     }
+    distributor.activate(active);
     const Status distributed = distributor.distribute(whole);
     if (!distributed.ok()) {
       return distributed;
     }
+    distributor.accumulate_served(served);
   }
 
   if (distributor.effective_pass.overcommit) {
     add_note(decision.notes, StatusCode::PolicyOvercommit, ReasonCode::OvercommitDetected,
              SubjectId{}, "declared guarantee floors exceed the whole being distributed");
+  }
+
+  // In identity order, so the notes do not depend on the producer's order, and
+  // with a mark when the list is cut.
+  std::sort(ungoverned.begin(), ungoverned.end());
+  for (std::size_t i = 0; i < ungoverned.size(); ++i) {
+    if (decision.notes.size() + 1 == kMaxNotes && ungoverned.size() - i > 1) {
+      add_note(decision.notes, StatusCode::NotFound, ReasonCode::None, SubjectId{},
+               to_decimal(ungoverned.size() - i) + " more subjects that the policy does not govern");
+      break;
+    }
+    add_note(decision.notes, StatusCode::NotFound, ReasonCode::None,
+             SubjectId::from_value(ungoverned[i]),
+             "evidence names a subject that the policy does not govern; ignored");
   }
 
   // --- Per-subject authoritative numbers ------------------------------------
@@ -800,18 +989,12 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     plan.group_entitlement = distributor.nodes[node_index].allocation;
 
     const SubjectAccounting* entry = find_accounting(subject.id);
-    const std::uint64_t carried_deficit =
-        entry == nullptr ? 0 : std::min(entry->cumulative_deficit, policy.max_carry_units);
+
     const std::uint64_t this_window_deficit =
         plan.served < plan.entitlement ? plan.entitlement - plan.served : 0;
     const std::uint64_t this_window_surplus =
         plan.served > plan.entitlement ? plan.served - plan.entitlement : 0;
     plan.surplus = this_window_surplus;
-    std::uint64_t effective_deficit = 0;
-    if (!checked_add(this_window_deficit, carried_deficit, effective_deficit)) {
-      return Status(StatusCode::ArithmeticOverflow, "effective deficit overflows");
-    }
-    plan.effective_deficit = effective_deficit;
     plan.this_window_deficit = this_window_deficit;
     plan.deviation = static_cast<std::int64_t>(plan.served) - static_cast<std::int64_t>(plan.entitlement);
 
@@ -834,6 +1017,16 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
                             policy.max_carry_units, carry)) {
       return Status(StatusCode::ArithmeticOverflow, "carry application overflows");
     }
+    // Credit already paid for a deficit it covers, and a surplus repays debt before
+    // it counts as surplus, so no subject is owed and in excess at the same time.
+    const std::uint64_t remaining_debt =
+        entry == nullptr
+            ? 0
+            : std::min(entry->cumulative_deficit - carry.debit_applied, policy.max_carry_units);
+    if (!checked_add(carry.deficit_units, remaining_debt, plan.effective_deficit)) {
+      return Status(StatusCode::ArithmeticOverflow, "effective deficit overflows");
+    }
+    plan.recognized_surplus = carry.surplus_units;
     plan.carry = carry;
   }
 
@@ -849,8 +1042,14 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
       if (observation == nullptr) {
         continue;
       }
-      plan.unserved_streak = std::max(plan.unserved_streak, observation->unserved_streak);
-      plan.below_floor_streak = std::max(plan.below_floor_streak, observation->below_floor_streak);
+      // A streak ends in a window that breaks it, whatever the producer still claims.
+      if (plan.unserved_streak > 0) {
+        plan.unserved_streak = std::max(plan.unserved_streak, observation->unserved_streak);
+      }
+      if (plan.below_floor_streak > 0) {
+        plan.below_floor_streak =
+            std::max(plan.below_floor_streak, observation->below_floor_streak);
+      }
       const Subject& subject = policy.subjects[i];
       const bool unserved_starving = subject.starvation_windows > 0 &&
                                      plan.unserved_streak >= subject.starvation_windows;
@@ -866,11 +1065,10 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
   }
 
   // --- Demand, supply, bounds ------------------------------------------------
-  for (std::size_t i = 0; i < subject_count; ++i) {
+  // A population with an unknown or stale member never plans anything: what that
+  // member was served is part of what a correction would redistribute.
+  for (std::size_t i = 0; i < subject_count && authority_complete; ++i) {
     SubjectPlan& plan = plans[i];
-    if (!plan.has_authority) {
-      continue;
-    }
     const Subject& subject = policy.subjects[i];
     const SubjectAccounting* entry = find_accounting(subject.id);
     if (policy.cooldown_windows > 0 && entry != nullptr && entry->last_correction_window.valid() &&
@@ -882,13 +1080,16 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     }
 
     const bool demand_side = plan.effective_deficit > policy.fair_band_units;
+    if (demand_side && plan.cooling) {
+      ++decision.correction.cooldown_suppressed;
+    }
     if (demand_side && !plan.cooling) {
       plan.demand = std::min({plan.effective_deficit, subject.max_augment_units, kMaxServiceUnits});
     }
 
-    const bool supply_side = plan.surplus > 0;
+    const bool supply_side = plan.recognized_surplus > 0;
     if (supply_side) {
-      const std::uint64_t cap = std::min(plan.surplus, subject.max_reduce_units);
+      const std::uint64_t cap = std::min(plan.recognized_surplus, subject.max_reduce_units);
       std::uint64_t allowed = cap;
       if (subject.protected_obligation) {
         const std::uint64_t headroom =
@@ -899,39 +1100,6 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
       plan.withheld = cap - allowed;
     }
   }
-
-  std::uint64_t pool = 0;
-  std::uint64_t demand_total = 0;
-  std::uint64_t withheld_total = 0;
-  for (const SubjectPlan& plan : plans) {
-    if (!checked_add(pool, plan.reducible, pool) ||
-        !checked_add(demand_total, plan.demand, demand_total) ||
-        !checked_add(withheld_total, plan.withheld, withheld_total)) {
-      return Status(StatusCode::ArithmeticOverflow, "correction totals overflow");
-    }
-  }
-
-  std::uint64_t budget_bps = kMaxServiceUnits * static_cast<std::uint64_t>(kMaxSubjects);
-  if (policy.max_correction_bps < 100000u) {
-    const MulDivResult computed =
-        mul_div(whole, policy.max_correction_bps, static_cast<std::uint64_t>(kBasisPointScale));
-    if (!computed.ok()) {
-      return Status(StatusCode::ArithmeticOverflow, "basis point budget overflows");
-    }
-    budget_bps = computed.value;
-  }
-
-  std::uint64_t authorized = std::min({pool, demand_total, policy.max_correction_units, budget_bps});
-  decision.correction.reducible_pool_units = pool;
-  decision.correction.demand_units = demand_total;
-  decision.correction.authorized_budget_units = authorized;
-  decision.correction.withheld_units = withheld_total;
-  decision.correction.bounded_by_policy_total =
-      policy.max_correction_units < std::min(pool, demand_total) &&
-      policy.max_correction_units <= budget_bps;
-  decision.correction.bounded_by_policy_bps =
-      budget_bps < std::min(pool, demand_total) && budget_bps < policy.max_correction_units;
-  decision.correction.authority_missing = !global_ok;
 
   // Augmentation is granted in a fixed order: starvation first, then the largest
   // recognized deficit, then the stronger obligation, then identity.
@@ -955,13 +1123,63 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     return policy.subjects[a].id.value() < policy.subjects[b].id.value();
   });
 
+  std::uint64_t pool = 0;
+  std::uint64_t demand_total = 0;
+  std::uint64_t withheld_total = 0;
+  for (const SubjectPlan& plan : plans) {
+    if (!checked_add(pool, plan.reducible, pool) ||
+        !checked_add(demand_total, plan.demand, demand_total) ||
+        !checked_add(withheld_total, plan.withheld, withheld_total)) {
+      return Status(StatusCode::ArithmeticOverflow, "correction totals overflow");
+    }
+  }
+
+  std::vector<std::uint64_t> reducible(subject_count, 0);
+  for (std::size_t i = 0; i < subject_count; ++i) {
+    reducible[i] = plans[i].reducible;
+  }
+  GroupObligations obligations(distributor, reducible);
+  for (const std::size_t index : demand_order) {
+    plans[index].fundable =
+        obligations.fund(distributor.subject_node[index], plans[index].demand);
+  }
+  for (std::size_t g = 0; g < distributor.nodes.size(); ++g) {
+    pool -= obligations.withheld(g);
+    withheld_total += obligations.withheld(g);
+  }
+
+  std::uint64_t budget_bps = kMaxServiceUnits * static_cast<std::uint64_t>(kMaxSubjects);
+  if (policy.max_correction_bps < 100000u) {
+    const MulDivResult computed =
+        mul_div(whole, policy.max_correction_bps, static_cast<std::uint64_t>(kBasisPointScale));
+    if (!computed.ok()) {
+      return Status(StatusCode::ArithmeticOverflow, "basis point budget overflows");
+    }
+    budget_bps = computed.value;
+  }
+
+  std::uint64_t authorized = std::min({pool, demand_total, policy.max_correction_units, budget_bps});
+  decision.correction.reducible_pool_units = pool;
+  decision.correction.demand_units = demand_total;
+  decision.correction.authorized_budget_units = authorized;
+  decision.correction.withheld_units = withheld_total;
+  decision.correction.bounded_by_policy_total =
+      policy.max_correction_units < std::min(pool, demand_total) &&
+      policy.max_correction_units <= budget_bps;
+  decision.correction.bounded_by_policy_bps =
+      budget_bps < std::min(pool, demand_total) && budget_bps < policy.max_correction_units;
+  decision.correction.authority_missing = !authority_complete;
+
+
+
   std::uint64_t remaining = authorized;
   for (const std::size_t index : demand_order) {
     if (remaining == 0) {
       break;
     }
-    const std::uint64_t grant = std::min(plans[index].demand, remaining);
+    const std::uint64_t grant = std::min(plans[index].fundable, remaining);
     plans[index].augment = grant;
+    obligations.augmented(distributor.subject_node[index], grant);
     remaining -= grant;
   }
   const std::uint64_t augment_total = authorized - remaining;
@@ -990,7 +1208,8 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     if (reduce_remaining == 0) {
       break;
     }
-    const std::uint64_t take = std::min(plans[index].reducible, reduce_remaining);
+    const std::uint64_t take = obligations.draw(
+        distributor.subject_node[index], std::min(plans[index].reducible, reduce_remaining));
     plans[index].reduce = take;
     reduce_remaining -= take;
   }
@@ -1016,8 +1235,11 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     }
   }
   // The plan is obligation-limited only when units that could have funded the
-  // demand were actually held back by a protected obligation.
-  const bool blocked = unsatisfied > 0 && withheld_total > 0 && authorized < demand_total;
+  // demand were actually held back by a protected obligation. When a policy bound
+  // is the smaller limit, the withheld units would not have been granted either.
+  const std::uint64_t policy_budget = std::min(policy.max_correction_units, budget_bps);
+  const bool blocked =
+      unsatisfied > 0 && withheld_total > 0 && pool < std::min(demand_total, policy_budget);
   decision.correction.protected_obligation_blocked = blocked;
   decision.correction.augment_units = authorized;
   decision.correction.reduce_units = authorized;
@@ -1041,7 +1263,8 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
       continue;
     }
     const Subject& subject = policy.subjects[i];
-    const bool deficit_side = plan.effective_deficit > policy.fair_band_units;
+    const bool owed = plan.effective_deficit > policy.fair_band_units;
+    const bool deficit_side = owed || plan.this_window_deficit > policy.fair_band_units;
     const bool surplus_side = plan.surplus > policy.fair_band_units;
     const ReasonCode deficit_reason =
         plan.floor_binding ? ReasonCode::GuaranteeFloorDeficit : ReasonCode::WeightedShareDeficit;
@@ -1067,12 +1290,18 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
         plan.reason = deficit_reason;
       } else {
         plan.outcome = Outcome::UnderServed;
-        if (plan.cooling) {
+        if (!owed) {
+          plan.reason = deficit_reason;  // carried credit covers this window's deficit
+        } else if (!authority_complete) {
+          plan.reason = ReasonCode::NoCorrectionAvailable;
+        } else if (plan.cooling) {
           plan.reason = ReasonCode::CorrectiveCooldown;
         } else if (subject.max_augment_units == 0) {
-          plan.reason = ReasonCode::PolicyBoundReached;
-        } else if (plan.effective_deficit > plan.demand) {
           plan.reason = ReasonCode::SubjectCapReached;
+        } else if (pool == 0) {
+          plan.reason = ReasonCode::NoCorrectionAvailable;
+        } else if (policy_budget == 0) {
+          plan.reason = ReasonCode::PolicyBoundReached;
         } else {
           plan.reason = ReasonCode::CorrectiveBudgetExhausted;
         }
@@ -1127,43 +1356,14 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     const std::int64_t delta = static_cast<std::int64_t>(plan.entitlement) -
                                static_cast<std::int64_t>(plan.base_entitlement);
     state.priority_delta_units = delta;
-    state.applied_modifier_bps = subject.priority_modifier_bps;
-    state.modifier_clipped = false;
-    if (subject.priority_modifier_bps > static_cast<std::int32_t>(policy.max_priority_modifier_bps)) {
-      state.applied_modifier_bps = static_cast<std::int32_t>(policy.max_priority_modifier_bps);
-      state.modifier_clipped = true;
-    } else if (subject.priority_modifier_bps <
-               -static_cast<std::int32_t>(policy.max_priority_modifier_bps)) {
-      state.applied_modifier_bps = -static_cast<std::int32_t>(policy.max_priority_modifier_bps);
-      state.modifier_clipped = true;
-    }
+    state.applied_modifier_bps = clipped_modifier(policy, subject);
+    state.modifier_clipped = state.applied_modifier_bps != subject.priority_modifier_bps;
     (void)plan.observed_qos;
     decision.subjects.push_back(std::move(state));
   }
 
   // --- Group rollups ---------------------------------------------------------
   {
-    std::vector<std::uint64_t> group_withheld(distributor.nodes.size(), 0);
-    for (std::size_t i = 0; i < subject_count; ++i) {
-      const Subject& subject = policy.subjects[i];
-      const auto it = distributor.by_id.find(subject.group.value());
-      if (it == distributor.by_id.end()) {
-        continue;
-      }
-      std::size_t cursor = it->second;
-      for (;;) {
-        if (plans[i].has_authority) {
-          distributor.nodes[cursor].served += plans[i].served;
-        }
-        if (plans[i].withheld > 0) {
-          group_withheld[cursor] += plans[i].withheld;
-        }
-        if (!distributor.nodes[cursor].has_parent) {
-          break;
-        }
-        cursor = distributor.nodes[cursor].parent_node;
-      }
-    }
     decision.groups.reserve(distributor.nodes.size());
     for (std::size_t g = 0; g < distributor.nodes.size(); ++g) {
       const FairnessGroup& group = policy.groups[g];
@@ -1179,13 +1379,18 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
       state.is_protected_obligation = group.protected_obligation;
       state.obligation_rank = group.obligation_rank;
       state.guarantee_floor_units = group.guarantee_floor;
-      state.withheld_correction = group_withheld[g] > 0;
+      state.withheld_correction = obligations.withheld(g) > 0;
       state.label = group.label;
       decision.groups.push_back(std::move(state));
     }
   }
 
   // --- Bounded corrective intent --------------------------------------------
+  // The bound that cut the budget as a whole, when one did.
+  const CorrectionBound budget_bound =
+      decision.correction.bounded_by_policy_total ? CorrectionBound::PolicyTotalBudget
+      : decision.correction.bounded_by_policy_bps ? CorrectionBound::PolicyBasisPoints
+                                                  : CorrectionBound::BudgetExhausted;
   InterventionGeneration generation = accounting.intervention_generation;
   const std::uint64_t window_value = request.window.value();
   auto next_generation = [&]() {
@@ -1211,8 +1416,12 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     intent.subject_generation = subject.generation;
     intent.group = subject.group;
     intent.units = plan.augment;
-    intent.bound = plan.augment < plan.demand ? CorrectionBound::BudgetExhausted
-                                              : CorrectionBound::DemandSatisfied;
+    if (plan.augment < plan.demand) {
+      intent.bound = plan.blocked ? CorrectionBound::ProtectedObligation : budget_bound;
+    } else {
+      intent.bound = plan.demand < plan.effective_deficit ? CorrectionBound::SubjectAugmentCap
+                                                          : CorrectionBound::DemandSatisfied;
+    }
     intent.reason = plan.reason;
     intent.from_starvation = plan.starving;
     intent.from_protected_obligation = subject.protected_obligation;
@@ -1238,11 +1447,14 @@ Result<FairnessDecision> evaluate_fairness(const EvaluationContext& context) {
     intent.subject_generation = subject.generation;
     intent.group = subject.group;
     intent.units = plan.reduce;
-    intent.bound = plan.reduce < plan.reducible ? CorrectionBound::BudgetExhausted
-                                                : CorrectionBound::PolicyTotalBudget;
-    if (plan.reduce == plan.reducible) {
-      intent.bound = plan.withheld > 0 ? CorrectionBound::ProtectedObligation
-                                       : CorrectionBound::DemandSatisfied;
+    if (plan.reduce < plan.reducible) {
+      // With all free supply drawn, only the obligation of a group keeps the rest.
+      intent.bound = blocked ? CorrectionBound::ProtectedObligation : budget_bound;
+    } else if (plan.withheld > 0) {
+      intent.bound = CorrectionBound::ProtectedObligation;
+    } else {
+      intent.bound = plan.reducible < plan.recognized_surplus ? CorrectionBound::SubjectReduceCap
+                                                              : CorrectionBound::DemandSatisfied;
     }
     intent.reason = ReasonCode::WeightedShareSurplus;
     intent.from_starvation = false;

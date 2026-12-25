@@ -4,6 +4,7 @@
 #include "fairness_governor/persist/store.hpp"
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <utility>
 
@@ -23,28 +24,69 @@ constexpr std::uint16_t kPayloadChecksumOffset = 48;
   return base + suffix;
 }
 
+[[nodiscard]] std::string lock_path(const std::string& directory) {
+  return directory + "/fairness.lock";
+}
+
+/// True for damage an interrupted replace can leave behind. A record that could
+/// not be read, or that belongs to another format, is not such damage.
+[[nodiscard]] bool torn(const LoadedRecord& record) noexcept {
+  return record.code == StatusCode::Truncated || record.code == StatusCode::ChecksumMismatch ||
+         record.code == StatusCode::CorruptRecord;
+}
+
+[[nodiscard]] LoadedRecord load_path(const std::string& path, RecordKind kind) {
+  LoadedRecord record;
+  record.kind = kind;
+  if (!fsutil::exists(path)) {
+    record.present = false;
+    record.code = StatusCode::NotFound;
+    record.detail = "no committed record";
+    return record;
+  }
+  record.present = true;
+  Result<ByteBuffer> bytes =
+      fsutil::read_file(path, kRecordHeaderSize + kMaxDurablePayloadBytes);
+  if (!bytes.ok()) {
+    record.code = bytes.code();
+    record.detail = std::string(bytes.status().detail());
+    return record;
+  }
+  Status decoded = decode_record(bytes.value(), kind, record.generation, record.writer_boot,
+                                 record.writer_ordinal, record.payload);
+  if (!decoded.ok()) {
+    record.code = decoded.code();
+    record.detail = std::string(decoded.detail());
+    return record;
+  }
+  record.code = StatusCode::Ok;
+  record.detail.clear();
+  return record;
+}
+
 }  // namespace
 
 ByteBuffer encode_record(RecordKind kind, std::uint64_t generation, const Incarnation& writer,
                          const ByteBuffer& payload) {
-  ByteBuffer record(kRecordHeaderSize + payload.size(), 0);
-  store_le<std::uint32_t>(record.data() + 0, kRecordMagic);
-  store_le<std::uint16_t>(record.data() + 4, kFormatVersion);
-  store_le<std::uint16_t>(record.data() + 6, static_cast<std::uint16_t>(kind));
-  store_le<std::uint32_t>(record.data() + 8, 0);   // flags
-  store_le<std::uint32_t>(record.data() + 12, 0);  // reserved
-  store_le<std::uint64_t>(record.data() + 16, generation);
-  store_le<std::uint64_t>(record.data() + 24, writer.boot.value());
-  store_le<std::uint64_t>(record.data() + 32, writer.ordinal);
-  store_le<std::uint64_t>(record.data() + 40, static_cast<std::uint64_t>(payload.size()));
-  store_le<std::uint64_t>(record.data() + kPayloadChecksumOffset,
+  std::array<std::uint8_t, kRecordHeaderSize> header{};
+  store_le<std::uint32_t>(header.data() + 0, kRecordMagic);
+  store_le<std::uint16_t>(header.data() + 4, kFormatVersion);
+  store_le<std::uint16_t>(header.data() + 6, static_cast<std::uint16_t>(kind));
+  store_le<std::uint32_t>(header.data() + 8, 0);   // flags
+  store_le<std::uint32_t>(header.data() + 12, 0);  // reserved
+  store_le<std::uint64_t>(header.data() + 16, generation);
+  store_le<std::uint64_t>(header.data() + 24, writer.boot.value());
+  store_le<std::uint64_t>(header.data() + 32, writer.ordinal);
+  store_le<std::uint64_t>(header.data() + 40, static_cast<std::uint64_t>(payload.size()));
+  store_le<std::uint64_t>(header.data() + kPayloadChecksumOffset,
                           checksum64(payload.data(), payload.size()));
-  store_le<std::uint64_t>(record.data() + kHeaderChecksumOffset, 0);
-  store_le<std::uint64_t>(record.data() + kHeaderChecksumOffset,
-                          checksum64(record.data(), kRecordHeaderSize));
-  if (!payload.empty()) {
-    std::copy(payload.begin(), payload.end(), record.begin() + kRecordHeaderSize);
-  }
+  store_le<std::uint64_t>(header.data() + kHeaderChecksumOffset, 0);
+  store_le<std::uint64_t>(header.data() + kHeaderChecksumOffset,
+                          checksum64(header.data(), kRecordHeaderSize));
+  ByteBuffer record;
+  record.reserve(header.size() + payload.size());
+  record.insert(record.end(), header.begin(), header.end());
+  record.insert(record.end(), payload.begin(), payload.end());
   return record;
 }
 
@@ -90,6 +132,9 @@ Status decode_record(const ByteBuffer& bytes, RecordKind expected_kind,
       payload_checksum) {
     return Status(StatusCode::ChecksumMismatch, "record payload checksum mismatch");
   }
+  if (load_le<std::uint64_t>(header + 16) == 0) {
+    return Status(StatusCode::CorruptRecord, "record generation must be >= 1");
+  }
   generation_out = load_le<std::uint64_t>(header + 16);
   writer_boot_out = BootId::from_value(load_le<std::uint64_t>(header + 24));
   writer_ordinal_out = load_le<std::uint64_t>(header + 32);
@@ -115,36 +160,56 @@ Status DurableStore::recover(RecordKind kind, RecoveryNotes& notes) const {
   const std::string journal = companion_path(base, ".jnl");
   const std::string backup = companion_path(base, ".prev");
 
+  if (!fsutil::exists(journal) && !fsutil::exists(backup) && !fsutil::exists(temp)) {
+    return Status::success();
+  }
+  // Those files may belong to a commit another governor is making right now:
+  // only what is still there once that commit has ended was left behind.
+  const Result<fsutil::FileLock> lock = fsutil::FileLock::acquire(lock_path(directory_));
+  if (!lock.ok()) {
+    return lock.status();
+  }
   const bool journal_present = fsutil::exists(journal);
   const bool backup_present = fsutil::exists(backup);
   const bool temp_present = fsutil::exists(temp);
 
   if (journal_present) {
-    notes.journal_cleared = true;
     const LoadedRecord main_record = load(kind);
+    if (main_record.present && !main_record.ok() && !torn(main_record)) {
+      // The committed record may be intact: neither it nor its backup is touched.
+      return Status(main_record.code, main_record.detail);
+    }
     if (main_record.present && main_record.ok()) {
-      // The replace completed before the crash; the committed record stands.
+      // The committed record stands: either the replace completed before the
+      // crash, or the attempt never reached it and its temporary is still here.
+      notes.journal_cleared = true;
+      notes.temp_discarded = temp_present;
+      notes.unfinished_attempt_discarded = temp_present;
       fsutil::remove_file(journal);
       fsutil::remove_file(backup);
       fsutil::remove_file(temp);
       return Status::success();
     }
     if (backup_present) {
+      const LoadedRecord backup_record = load_path(backup, kind);
+      if (!backup_record.ok()) {
+        notes.corruption_detected = true;
+        return Status(backup_record.code, "the backup record is not usable");
+      }
       const Status restored = fsutil::replace_file(backup, base);
-      fsutil::remove_file(journal);
-      fsutil::remove_file(temp);
       if (!restored.ok()) {
+        // The journal and the backup stay, so that the next recovery succeeds.
         notes.corruption_detected = true;
         return restored;
       }
+      fsutil::sync_directory(base);
+      fsutil::remove_file(journal);
+      fsutil::remove_file(temp);
+      notes.journal_cleared = true;
       notes.backup_recovered = true;
-      const LoadedRecord restored_record = load(kind);
-      if (!restored_record.ok()) {
-        notes.corruption_detected = true;
-        return Status(restored_record.code, "backup recovery produced an invalid record");
-      }
       return Status::success();
     }
+    notes.journal_cleared = true;
     // Nothing usable to fall back to: the attempt is abandoned and reported.
     notes.unfinished_attempt_discarded = true;
     notes.corruption_detected = main_record.present;
@@ -160,40 +225,16 @@ Status DurableStore::recover(RecordKind kind, RecoveryNotes& notes) const {
     notes.unfinished_attempt_discarded = true;
     fsutil::remove_file(temp);
   }
-  if (backup_present) {
+  // The backup is only superfluous next to a usable record; next to a damaged
+  // one it is the last good copy and stays for the operator.
+  if (backup_present && load(kind).ok()) {
     fsutil::remove_file(backup);
   }
   return Status::success();
 }
 
 LoadedRecord DurableStore::load(RecordKind kind) const {
-  LoadedRecord record;
-  record.kind = kind;
-  const std::string base = record_path(kind);
-  if (!fsutil::exists(base)) {
-    record.present = false;
-    record.code = StatusCode::NotFound;
-    record.detail = "no committed record";
-    return record;
-  }
-  record.present = true;
-  Result<ByteBuffer> bytes =
-      fsutil::read_file(base, kRecordHeaderSize + kMaxDurablePayloadBytes);
-  if (!bytes.ok()) {
-    record.code = bytes.code();
-    record.detail = std::string(bytes.status().detail());
-    return record;
-  }
-  Status decoded = decode_record(bytes.value(), kind, record.generation, record.writer_boot,
-                                 record.writer_ordinal, record.payload);
-  if (!decoded.ok()) {
-    record.code = decoded.code();
-    record.detail = std::string(decoded.detail());
-    return record;
-  }
-  record.code = StatusCode::Ok;
-  record.detail.clear();
-  return record;
+  return load_path(record_path(kind), kind);
 }
 
 Status DurableStore::commit(RecordKind kind, std::uint64_t expected_generation,
@@ -216,6 +257,13 @@ Status DurableStore::commit(RecordKind kind, std::uint64_t expected_generation,
   const std::string temp = companion_path(base, ".tmp");
   const std::string journal = companion_path(base, ".jnl");
   const std::string backup = companion_path(base, ".prev");
+
+  // Comparing the generation and replacing the record is one step: two
+  // governors on one store must never both be told that they committed it.
+  const Result<fsutil::FileLock> lock = fsutil::FileLock::acquire(lock_path(directory_));
+  if (!lock.ok()) {
+    return lock.status();
+  }
 
   const bool main_present = fsutil::exists(base);
   if (main_present) {

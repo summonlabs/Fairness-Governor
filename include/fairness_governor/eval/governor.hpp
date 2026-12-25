@@ -38,7 +38,8 @@ class DurableStore;
 struct IngestionLimits {
   /// Maximum distinct staged snapshots retained at once.
   std::uint32_t max_staged_snapshots{64};
-  /// Maximum retained service windows in the recent-history ring.
+  /// Maximum retained service windows in the recent-history ring: the evidence
+  /// identities remembered for the detection of contradictory duplicates.
   std::uint32_t max_history_windows{kMaxHistoryWindows};
   /// Maximum observations per staged snapshot.
   std::uint32_t max_observations_per_snapshot{kMaxEvidenceRecords};

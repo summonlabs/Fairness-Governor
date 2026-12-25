@@ -153,6 +153,9 @@ Status decode_policy(const ByteBuffer& bytes, FairnessPolicy& out) {
   if (!ok) {
     return Status(StatusCode::Truncated, "policy fields truncated");
   }
+  if (flag > 1) {
+    return Status(StatusCode::CorruptRecord, "policy flag is neither 0 nor 1");
+  }
   policy.enforce_guarantee_floors = flag != 0;
   if (!read_provenance(reader, policy.provenance)) {
     return Status(StatusCode::Truncated, "policy provenance truncated");
@@ -173,6 +176,9 @@ Status decode_policy(const ByteBuffer& bytes, FairnessPolicy& out) {
         !reader.u32(group.obligation_rank) || !reader.u8(protected_flag) ||
         !reader.blob(group.label, kMaxEncodedStringBytes)) {
       return Status(StatusCode::Truncated, "policy group record truncated");
+    }
+    if (protected_flag > 1) {
+      return Status(StatusCode::CorruptRecord, "policy group flag is neither 0 nor 1");
     }
     group.id = FairnessGroupId::from_value(id);
     group.generation = FairnessGroupGeneration::from_value(generation);
@@ -202,6 +208,9 @@ Status decode_policy(const ByteBuffer& bytes, FairnessPolicy& out) {
         !reader.u8(protected_flag) || !reader.u64(subject.max_reduce_units) ||
         !reader.u64(subject.max_augment_units) || !reader.blob(subject.label, kMaxEncodedStringBytes)) {
       return Status(StatusCode::Truncated, "policy subject record truncated");
+    }
+    if (protected_flag > 1) {
+      return Status(StatusCode::CorruptRecord, "policy subject flag is neither 0 nor 1");
     }
     subject.id = SubjectId::from_value(id);
     subject.generation = SubjectGeneration::from_value(generation);
@@ -319,10 +328,19 @@ Status decode_accounting(const ByteBuffer& bytes, FairnessAccounting& out) {
     entry.generation = SubjectGeneration::from_value(generation);
     entry.last_correction_window = ServiceWindowId::from_value(window);
     entry.last_correction_generation = InterventionGeneration::from_value(intervention);
+    if (!entry.id.valid() || !entry.generation.valid() ||
+        entry.last_correction_window.valid() != entry.last_correction_generation.valid()) {
+      return Status(StatusCode::CorruptRecord, "accounting subject identity is incoherent");
+    }
     accounting.subjects.push_back(std::move(entry));
   }
   if (!reader.empty()) {
     return Status(StatusCode::CorruptRecord, "accounting record has trailing bytes");
+  }
+  if (!accounting.policy_id.valid() || !accounting.policy_generation.valid() ||
+      !accounting.epoch.valid() ||
+      accounting.last_window.valid() != accounting.last_window_generation.valid()) {
+    return Status(StatusCode::CorruptRecord, "accounting identity is incoherent");
   }
   out = std::move(accounting);
   return Status::success();
@@ -446,6 +464,15 @@ std::uint64_t decision_digest(const FairnessDecision& decision) {
   writer.u64(decision.authority.request_id);
   writer.u32(decision.authority.attempt);
   writer.u8(static_cast<std::uint8_t>(decision.outcome));
+  writer.u32(decision.counts.fair);
+  writer.u32(decision.counts.over_served);
+  writer.u32(decision.counts.under_served);
+  writer.u32(decision.counts.starvation_risk);
+  writer.u32(decision.counts.correction_required);
+  writer.u32(decision.counts.blocked_by_stronger_obligation);
+  writer.u32(decision.counts.unknown);
+  writer.u32(decision.counts.stale);
+  writer.u64(decision.subjects.size());
   for (const SubjectFairnessState& state : decision.subjects) {
     writer.u64(state.id.value());
     writer.u64(state.generation.value());
@@ -469,7 +496,17 @@ std::uint64_t decision_digest(const FairnessDecision& decision) {
     writer.u64(state.unsatisfied_demand_units);
     writer.i64(state.priority_delta_units);
     writer.u32(static_cast<std::uint32_t>(state.applied_modifier_bps));
+    writer.u8(state.modifier_clipped ? 1 : 0);
+    writer.u8(state.is_protected_obligation ? 1 : 0);
+    writer.u32(state.obligation_rank);
+    writer.u64(state.guarantee_floor_units);
+    writer.u32(state.starvation_limit_windows);
+    writer.u32(state.guarantee_starvation_limit_windows);
+    write_priority(writer, state.expected_priority);
+    write_priority(writer, state.observed_priority);
+    writer.blob(state.label);
   }
+  writer.u64(decision.groups.size());
   for (const GroupFairnessState& state : decision.groups) {
     writer.u64(state.id.value());
     writer.u64(state.generation.value());
@@ -477,7 +514,14 @@ std::uint64_t decision_digest(const FairnessDecision& decision) {
     writer.u64(state.served_units);
     writer.i64(state.deviation_units);
     writer.u8(state.withheld_correction ? 1 : 0);
+    writer.u64(state.parent.value());
+    writer.u32(state.depth);
+    writer.u8(state.is_protected_obligation ? 1 : 0);
+    writer.u32(state.obligation_rank);
+    writer.u64(state.guarantee_floor_units);
+    writer.blob(state.label);
   }
+  writer.u64(decision.intents.size());
   for (const CorrectiveIntent& intent : decision.intents) {
     writer.u64(intent.id.value());
     writer.u64(intent.generation.value());
@@ -487,6 +531,10 @@ std::uint64_t decision_digest(const FairnessDecision& decision) {
     writer.u8(static_cast<std::uint8_t>(intent.bound));
     writer.u16(static_cast<std::uint16_t>(intent.reason));
     writer.u8(intent.from_starvation ? 1 : 0);
+    writer.u64(intent.subject_generation.value());
+    writer.u64(intent.group.value());
+    writer.u8(intent.from_protected_obligation ? 1 : 0);
+    writer.u32(intent.obligation_rank);
   }
   writer.u64(decision.correction.reducible_pool_units);
   writer.u64(decision.correction.demand_units);
@@ -497,6 +545,16 @@ std::uint64_t decision_digest(const FairnessDecision& decision) {
   writer.u64(decision.correction.unsatisfied_demand_units);
   writer.u8(decision.correction.protected_obligation_blocked ? 1 : 0);
   writer.u8(decision.correction.authority_missing ? 1 : 0);
+  writer.u32(decision.correction.cooldown_suppressed);
+  writer.u8(decision.correction.bounded_by_policy_total ? 1 : 0);
+  writer.u8(decision.correction.bounded_by_policy_bps ? 1 : 0);
+  writer.u64(decision.notes.size());
+  for (const DiagnosticNote& note : decision.notes) {
+    writer.u16(static_cast<std::uint16_t>(note.code));
+    writer.u16(static_cast<std::uint16_t>(note.reason));
+    writer.u64(note.subject.value());
+    writer.blob(note.detail);
+  }
   return digest_bytes(buffer);
 }
 

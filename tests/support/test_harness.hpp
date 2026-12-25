@@ -81,7 +81,7 @@ struct Registrar {
 };
 
 /// Records the current test failure.
-void fail(const char* file, int line, const std::string& message);
+[[noreturn]] void fail(const char* file, int line, const std::string& message);
 
 /// Runs every registered test and returns the process exit code.
 int run_all(int argc, char** argv);

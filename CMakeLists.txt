@@ -106,6 +106,12 @@ target_include_directories(fairness_governor
 
 fg_apply_strict_warnings(fairness_governor)
 
+# The library guards its state with mutexes; without this a program that uses the
+# static library does not link with every compiler.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(fairness_governor PUBLIC Threads::Threads)
+
 if(WIN32)
   target_link_libraries(fairness_governor PRIVATE ws2_32)
   # Winsock is used only through the private implementation; a consumer needs the

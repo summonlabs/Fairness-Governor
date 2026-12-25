@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "fairness_governor/core/status.hpp"
 #include "fairness_governor/eval/governor.hpp"
@@ -44,6 +45,7 @@ struct LinkStats {
 };
 
 struct LinkServerOptions {
+  /// Must be a loopback address: frames are not authenticated.
   std::string bind_address{"127.0.0.1"};
   /// 0 requests an ephemeral port; the bound port is reported by port().
   std::uint16_t port{0};
@@ -61,6 +63,8 @@ struct LinkServerOptions {
   /// When true, every newly staged snapshot is immediately evaluated and its
   /// window durably committed. This turns the link into a complete governance
   /// loop; when false the link only stages evidence for a separate evaluator.
+  /// Evidence whose window could not be committed is acknowledged with the
+  /// reason, and submitting it again repeats the attempt.
   bool evaluate_on_ingest{false};
 };
 
@@ -129,7 +133,7 @@ class EvidenceLinkClient {
   [[nodiscard]] Result<EvidenceAck> submit(const EvidenceSnapshot& snapshot);
 
   /// Sends a goodbye frame. When `request_shutdown` is true the server stops
-  /// accepting after acknowledging.
+  /// accepting after acknowledging, and success means that it acknowledged.
   [[nodiscard]] Status goodbye(bool request_shutdown);
 
   void close() noexcept;

@@ -418,6 +418,7 @@ ChildResult run_child(const std::string& command_line, bool capture_output) {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only;  // the full name of one test: suite.name
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
@@ -425,6 +426,8 @@ int run_all(int argc, char** argv) {
       list_only = true;
     } else if (argument.rfind("--filter=", 0) == 0) {
       filter = argument.substr(9);
+    } else if (!argument.empty() && argument.front() != '-') {
+      only = argument;
     }
   }
 
@@ -442,6 +445,9 @@ int run_all(int argc, char** argv) {
   for (const TestCase& test : cases) {
     const std::string full_name = std::string(test.suite) + "." + test.name;
     if (!filter.empty() && full_name.find(filter) == std::string::npos) {
+      continue;
+    }
+    if (!only.empty() && full_name != only) {
       continue;
     }
     ++executed;

@@ -52,6 +52,29 @@ void append_u64(std::string& out, const char* name, std::uint64_t value) {
   out += to_decimal(value);
 }
 
+/// Appends a label. A control character is written as \xNN, so a label can never
+/// start a line of its own in the line-oriented rendering.
+void append_label(std::string& out, const std::string& label) {
+  constexpr char kHex[] = "0123456789abcdef";
+  out += " label=";
+  for (const char character : label) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte < 0x20 || byte == 0x7F) {
+      out += "\\x";
+      out += kHex[byte >> 4];
+      out += kHex[byte & 0x0F];
+    } else {
+      out += character;
+    }
+  }
+}
+
+void append_priority(std::string& out, const char* name, const PriorityClassRef& reference) {
+  append_u64(out, name, reference.id.value());
+  out += ':';
+  out += to_decimal(reference.generation.value());
+}
+
 void append_i64(std::string& out, const char* name, std::int64_t value) {
   out += ' ';
   out += name;
@@ -61,8 +84,6 @@ void append_i64(std::string& out, const char* name, std::int64_t value) {
   }
   out += to_decimal(magnitude(value));
 }
-
-const char* yes_no(bool value) noexcept { return value ? "1" : "0"; }
 
 }  // namespace
 
@@ -140,8 +161,7 @@ std::string explain(const FairnessDecision& decision, const ExplainOptions& opti
       append_u64(line, "obligation_rank", group.obligation_rank);
       append_u64(line, "withheld_correction", group.withheld_correction ? 1 : 0);
       if (!group.label.empty()) {
-        line += " label=";
-        line += group.label;
+        append_label(line, group.label);
       }
       text.line(line);
     }
@@ -182,14 +202,13 @@ std::string explain(const FairnessDecision& decision, const ExplainOptions& opti
       append_u64(line, "reduce", subject.proposed_reduce_units);
       append_u64(line, "unsatisfied", subject.unsatisfied_demand_units);
       if (subject.expected_priority.present()) {
-        append_u64(line, "priority_ref", subject.expected_priority.id.value());
+        append_priority(line, "priority_ref", subject.expected_priority);
       }
       if (subject.observed_priority.present()) {
-        append_u64(line, "observed_priority_ref", subject.observed_priority.id.value());
+        append_priority(line, "observed_priority_ref", subject.observed_priority);
       }
       if (!subject.label.empty()) {
-        line += " label=";
-        line += subject.label;
+        append_label(line, subject.label);
       }
       text.line(line);
     }

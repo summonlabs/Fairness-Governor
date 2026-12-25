@@ -26,3 +26,8 @@ add_subdirectory(adversarial)
 add_subdirectory(concurrency)
 add_subdirectory(persistence)
 add_subdirectory(multiprocess)
+
+# One case for each documented promise that was once broken.
+foreach(part storage network engine governor)
+  fg_add_test(fg_contract_${part} SOURCES contract/test_contract_${part}.cpp)
+endforeach()

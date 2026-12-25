@@ -223,6 +223,12 @@ bool Parser::parse(Scenario& out, ParseError& error) {
       return false;
     }
     const std::string& directive = line.tokens[0];
+    if (line.has_label && directive != "group" && directive != "subject") {
+      // A label takes the rest of its line, so accepting it here would drop
+      // every attribute written after it.
+      set_error(error, "only a group or a subject takes a label");
+      return false;
+    }
     if (directive == "version") {
       if (saw_version || line.tokens.size() != 2) {
         set_error(error, "version must appear exactly once with one value");
@@ -240,23 +246,27 @@ bool Parser::parse(Scenario& out, ParseError& error) {
       set_error(error, "the first directive must be: version 1");
       return false;
     }
-    saw_body = true;
 
     if (directive == "epoch") {
-      if (line.tokens.size() != 2) {
-        set_error(error, "epoch takes exactly one value");
+      if (scenario.epoch.valid() || line.tokens.size() != 2) {
+        set_error(error, "epoch must appear at most once with one value");
         return false;
       }
       std::uint64_t value = 0;
-      if (!parse_u64(line.tokens[1], value)) {
-        set_error(error, "epoch is not an unsigned integer");
+      if (!parse_u64(line.tokens[1], value) || value == 0) {
+        set_error(error, "epoch is not an unsigned integer >= 1");
         return false;
       }
       scenario.epoch = FabricEpoch::from_value(value);
       continue;
     }
 
+    saw_body = true;
     if (directive == "policy") {
+      if (scenario.has_policy) {
+        set_error(error, "policy must appear at most once");
+        return false;
+      }
       if (line.tokens.size() < 3) {
         set_error(error, "policy requires an identity and a generation");
         return false;
@@ -269,6 +279,7 @@ bool Parser::parse(Scenario& out, ParseError& error) {
       }
       scenario.policy.id = FairnessPolicyId::from_value(id);
       scenario.policy.generation = FairnessPolicyGeneration::from_value(generation);
+      std::unordered_set<std::string> seen;
       for (std::size_t i = 3; i < line.tokens.size(); ++i) {
         const std::string& token = line.tokens[i];
         const std::size_t equals = token.find('=');
@@ -278,6 +289,10 @@ bool Parser::parse(Scenario& out, ParseError& error) {
         }
         const std::string key = token.substr(0, equals);
         const std::string value = token.substr(equals + 1);
+        if (!seen.insert(key).second) {
+          set_error(error, "duplicate policy attribute: " + key);
+          return false;
+        }
         std::uint64_t number = 0;
         std::int64_t signed_number = 0;
         std::uint32_t small = 0;
@@ -640,11 +655,20 @@ bool Parser::parse(Scenario& out, ParseError& error) {
           return false;
         }
       }
+      if (seen.count("served") == 0) {
+        // Service nobody reported is unknown, not zero.
+        set_error(error, "obs requires the served units");
+        return false;
+      }
       current_evidence->observations.push_back(std::move(observation));
       continue;
     }
 
     if (directive == "request") {
+      if (scenario.has_request) {
+        set_error(error, "request must appear at most once");
+        return false;
+      }
       EvaluationRequest request;
       std::unordered_set<std::string> seen;
       for (std::size_t i = 1; i < line.tokens.size(); ++i) {

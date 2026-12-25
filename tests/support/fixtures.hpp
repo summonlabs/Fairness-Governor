@@ -140,7 +140,8 @@ inline void observe(EvidenceSnapshot& evidence, std::uint64_t subject, std::uint
       return &state;
     }
   }
-  return nullptr;
+  ::fgtest::fail(__FILE__, __LINE__,
+                 "the decision has no state for subject " + std::to_string(subject));
 }
 
 /// The canonical two-subject scenario used across several suites.

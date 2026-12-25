@@ -99,9 +99,10 @@ One state mutex per governor. Public operations take it for one state transition
 and never call another public operation, never invoke a callback, never join a
 thread, and never emit an event while holding it. Durable I/O happens under the
 lock because the store is single-writer and the ordering matters; no caller code
-runs there. The link server keeps a leaf statistics mutex, a worker-registry
-mutex that is held only to move finished workers out of the registry, and joins
-workers outside both. There is no path that takes two governor-level locks.
+runs there. The link server keeps leaf mutexes for its statistics, its connection
+budget and the publisher identities, a worker-registry mutex that is held only to
+register a worker or to move finished ones out, and joins workers outside all of
+them. There is no path that takes two governor-level locks.
 
 ## Durability
 
@@ -136,7 +137,9 @@ trusted: wrong magic, wrong version, unknown kind, unknown or unsupported flags,
 non-zero reserved fields, a payload beyond the negotiated bound, a bad checksum,
 or a short read.
 
-Handshake performs epoch and incarnation fencing. The server tracks an expected
-sequence per connection and refuses a skipped or replayed sequence. A peer that
-stops sending inside a frame is dropped once its idle budget is spent, so it
-cannot hold a connection slot indefinitely.
+Handshake performs epoch and incarnation fencing. A publisher identity belongs to
+one incarnation as long as that one has a session; another process takes over only
+afterwards, and the incarnation it replaced is refused from then on. The server
+tracks an expected sequence per connection and refuses a skipped or replayed
+sequence. A peer that stops sending inside a frame is dropped once its idle budget
+is spent, so it cannot hold a connection slot indefinitely.

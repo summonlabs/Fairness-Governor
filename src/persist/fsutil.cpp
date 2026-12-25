@@ -3,15 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fairness_governor/persist/fsutil.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -28,20 +34,52 @@ namespace {
   if (utf8.empty()) {
     return std::wstring();
   }
-  const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
-                                         static_cast<int>(utf8.size()), nullptr, 0);
-  if (length <= 0) {
-    return std::wstring();
+  // A path that is not valid UTF-8 is read in the system code page, which is
+  // what a command line delivers. Replacing the invalid bytes instead would
+  // give different directories one and the same name.
+  for (const UINT code_page : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
+    const int length = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, utf8.c_str(),
+                                           static_cast<int>(utf8.size()), nullptr, 0);
+    if (length > 0) {
+      std::wstring wide(static_cast<std::size_t>(length), L'\0');
+      MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, utf8.c_str(),
+                          static_cast<int>(utf8.size()), wide.data(), length);
+      return wide;
+    }
   }
-  std::wstring wide(static_cast<std::size_t>(length), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), length);
-  return wide;
+  return std::wstring();
 }
 
 [[nodiscard]] Status last_error_status(std::string_view what) {
   const DWORD code = GetLastError();
   return Status::failure(StatusCode::IoError,
                          std::string(what) + " failed with win32 error " + to_decimal(code));
+}
+
+/// Opens a file, waiting a bounded time (about 2 s) while another program, such
+/// as an inspection or an antivirus or indexing scan, holds it. A directory in
+/// the way is not transient and fails at once.
+[[nodiscard]] HANDLE open_patiently(const std::wstring& path, DWORD access, DWORD share,
+                                    DWORD disposition) {
+  for (int attempt = 0;; ++attempt) {
+    HANDLE handle = CreateFileW(path.c_str(), access, share, nullptr, disposition,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      return handle;
+    }
+    const DWORD code = GetLastError();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool transient = (code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION ||
+                            code == ERROR_LOCK_VIOLATION) &&
+                           !directory;
+    if (!transient || attempt >= 100) {
+      SetLastError(code);
+      return INVALID_HANDLE_VALUE;
+    }
+    Sleep(20);
+  }
 }
 #endif
 
@@ -60,11 +98,14 @@ std::uint64_t process_token() noexcept {
 
 bool exists(const std::string& path) {
 #ifdef _WIN32
-  const DWORD attributes = GetFileAttributesW(widen(path).c_str());
-  return attributes != INVALID_FILE_ATTRIBUTES;
+  if (GetFileAttributesW(widen(path).c_str()) != INVALID_FILE_ATTRIBUTES) {
+    return true;
+  }
+  const DWORD code = GetLastError();
+  return code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND;
 #else
   struct stat info {};
-  return ::stat(path.c_str(), &info) == 0;
+  return ::stat(path.c_str(), &info) == 0 || (errno != ENOENT && errno != ENOTDIR);
 #endif
 }
 
@@ -143,8 +184,8 @@ Status remove_file(const std::string& path) noexcept {
 
 Result<ByteBuffer> read_file(const std::string& path, std::uint64_t max_bytes) {
 #ifdef _WIN32
-  HANDLE handle = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE handle = open_patiently(widen(path), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING);
   if (handle == INVALID_HANDLE_VALUE) {
     return last_error_status("CreateFile(read)");
   }
@@ -199,8 +240,7 @@ Result<ByteBuffer> read_file(const std::string& path, std::uint64_t max_bytes) {
 
 Status write_file(const std::string& path, const ByteBuffer& data) {
 #ifdef _WIN32
-  HANDLE handle = CreateFileW(widen(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE handle = open_patiently(widen(path), GENERIC_WRITE, 0, CREATE_ALWAYS);
   if (handle == INVALID_HANDLE_VALUE) {
     return last_error_status("CreateFile(write)");
   }
@@ -229,6 +269,9 @@ Status write_file(const std::string& path, const ByteBuffer& data) {
   std::size_t offset = 0;
   while (offset < data.size()) {
     const ssize_t written = ::write(descriptor, data.data() + offset, data.size() - offset);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
     if (written <= 0) {
       ::close(descriptor);
       return Status(StatusCode::IoError, "write failed");
@@ -284,6 +327,57 @@ Status copy_file(const std::string& from, const std::string& to, std::uint64_t m
     return bytes.status();
   }
   return write_file(to, bytes.value());
+}
+
+Result<FileLock> FileLock::acquire(const std::string& path) {
+  constexpr int kAttempts = 1000;
+  constexpr std::chrono::milliseconds kPause{10};
+#ifdef _WIN32
+  const std::wstring wide = widen(path);
+  for (int attempt = 0;; ++attempt) {
+    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+      return FileLock(reinterpret_cast<std::intptr_t>(handle));
+    }
+    if (GetLastError() != ERROR_SHARING_VIOLATION) {
+      return last_error_status("CreateFile(lock)");
+    }
+    if (attempt >= kAttempts) {
+      return Status(StatusCode::Busy, "the store is held by another writer");
+    }
+    std::this_thread::sleep_for(kPause);
+  }
+#else
+  const int descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+  if (descriptor < 0) {
+    return Status(StatusCode::IoError, "opening the lock file failed");
+  }
+  for (int attempt = 0;; ++attempt) {
+    if (::flock(descriptor, LOCK_EX | LOCK_NB) == 0) {
+      return FileLock(descriptor);
+    }
+    const int code = errno;
+    if ((code != EWOULDBLOCK && code != EINTR) || attempt >= kAttempts) {
+      ::close(descriptor);
+      return code == EWOULDBLOCK ? Status(StatusCode::Busy, "the store is held by another writer")
+                                 : Status(StatusCode::IoError, "locking the store failed");
+    }
+    std::this_thread::sleep_for(kPause);
+  }
+#endif
+}
+
+FileLock::FileLock(FileLock&& other) noexcept : handle_(std::exchange(other.handle_, -1)) {}
+
+FileLock::~FileLock() {
+  if (handle_ != -1) {
+#ifdef _WIN32
+    CloseHandle(reinterpret_cast<HANDLE>(handle_));
+#else
+    ::close(static_cast<int>(handle_));
+#endif
+  }
 }
 
 Status sync_directory(const std::string& path) noexcept {

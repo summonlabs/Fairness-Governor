@@ -344,7 +344,8 @@ struct FairnessDecision {
            authority.evidence_generation == live.evidence_generation &&
            authority.window == live.window &&
            authority.window_generation == live.window_generation &&
-           authority.accounting_generation == live.accounting_generation;
+           authority.accounting_generation == live.accounting_generation &&
+           authority.governor == live.governor;
   }
 };
 

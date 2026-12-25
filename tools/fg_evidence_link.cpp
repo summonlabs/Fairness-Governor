@@ -1,12 +1,15 @@
 // Fairness Governor - evidence link server process.
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
+#include <charconv>
 #include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -27,25 +30,42 @@ using namespace fairness_governor;
   return true;
 }
 
+/// Reads a whole decimal number: no sign, no blanks, nothing behind it.
+template <class T>
+[[nodiscard]] bool parse_number(const std::string& text, T& out) {
+  const char* const end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, out);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string scenario_path;
   std::string store_path;
-  std::uint32_t port = 0;
+  std::uint16_t port = 0;
+  bool port_given = false;
   bool quiet = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
-    if (argument == "--scenario" && i + 1 < argc) {
+    if (argument == "--scenario" && i + 1 < argc && scenario_path.empty()) {
       scenario_path = argv[++i];
-    } else if (argument == "--store" && i + 1 < argc) {
+    } else if (argument == "--store" && i + 1 < argc && store_path.empty()) {
       store_path = argv[++i];
-    } else if (argument == "--port" && i + 1 < argc) {
-      port = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      if (store_path.empty()) {
+        std::cerr << "--store requires a directory\n";
+        return 2;
+      }
+    } else if (argument == "--port" && i + 1 < argc && !port_given) {
+      port_given = true;
+      if (!parse_number(argv[++i], port)) {
+        std::cerr << "--port requires a number from 0 to 65535: " << argv[i] << "\n";
+        return 2;
+      }
     } else if (argument == "--quiet") {
       quiet = true;
     } else {
-      std::cerr << "unknown option: " << argument << "\n";
+      std::cerr << "unknown, repeated or incomplete option: " << argument << "\n";
       return 2;
     }
   }
@@ -80,7 +100,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<FairnessGovernor>& governor = opened.value();
 
   LinkServerOptions options;
-  options.port = static_cast<std::uint16_t>(port);
+  options.port = port;
   options.evaluate_on_ingest = true;
   Result<std::unique_ptr<EvidenceLinkServer>> started =
       EvidenceLinkServer::start(*governor, options);
@@ -97,6 +117,10 @@ int main(int argc, char** argv) {
             << " boot=" << governor->incarnation().boot.value()
             << " ordinal=" << governor->incarnation().ordinal << "\n";
   std::cout.flush();
+  if (!std::cout) {
+    std::cerr << "the address of the link could not be written\n";
+    return 5;
+  }
 
   std::thread serving([&server]() { server->serve(); });
 
@@ -109,8 +133,9 @@ int main(int argc, char** argv) {
   if (serving.joinable()) {
     serving.join();
   }
+  // The sessions end first: what they still did belongs into the counters.
+  const Status drained = server->shutdown();
   const LinkStats stats = server->stats();
-  (void)server->shutdown();
 
   const FairnessAccounting accounting = governor->accounting();
   std::cout << "FG-LINK-STOPPED connections=" << stats.connections_accepted
@@ -131,9 +156,14 @@ int main(int argc, char** argv) {
             << " last_window=" << accounting.last_window.value()
             << " subjects=" << accounting.subjects.size() << "\n";
   std::cout.flush();
-  (void)governor->shutdown();
+  const Status released = governor->shutdown();
+  if (!drained.ok() || !released.ok()) {
+    std::cerr << "shutdown failed: " << (drained.ok() ? released : drained).to_string() << "\n";
+    return 4;
+  }
   if (!quiet) {
     std::cout << "FG-LINK-EXIT ok\n";
   }
-  return 0;
+  std::cout.flush();
+  return std::cout ? 0 : 5;
 }

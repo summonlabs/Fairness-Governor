@@ -4,11 +4,14 @@
 #include "fairness_governor/eval/governor.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "fairness_governor/core/checked.hpp"
 #include "fairness_governor/core/entropy.hpp"
@@ -24,6 +27,19 @@ namespace {
       reinterpret_cast<const std::uint8_t*>(producer.name.data()), producer.name.size());
   return (name_digest * 0x100000001B3ULL) ^ producer.instance;
 }
+
+/// Publishers whose sequence is remembered at the same time.
+constexpr std::size_t kMaxPublisherFences = 1024;
+
+using EvidenceKey = std::pair<std::uint64_t, std::uint64_t>;
+
+/// The sequence fence of one publisher.
+struct PublisherFence {
+  SequenceNumber highest{0};
+  /// Arrival number of the publisher's latest snapshot; the longest silent
+  /// publisher is the one that is forgotten when the table is full.
+  std::uint64_t last_arrival{0};
+};
 
 }  // namespace
 
@@ -42,9 +58,12 @@ struct FairnessGovernor::Impl {
   /// Staged snapshots keyed by service window value. Bounded by config.limits.
   std::map<std::uint64_t, EvidenceSnapshot> staged;
   /// Digest of every ingested snapshot identity, for contradiction detection.
-  std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> ingested;
+  std::map<EvidenceKey, std::uint64_t> ingested;
+  /// The same identities in order of arrival: the oldest is retired first.
+  std::deque<EvidenceKey> ingested_order;
   /// Highest sequence observed per publisher.
-  std::map<std::uint64_t, SequenceNumber> publisher_sequences;
+  std::map<std::uint64_t, PublisherFence> publisher_sequences;
+  std::uint64_t arrivals{0};
 
   std::atomic<bool> stopping{false};
 
@@ -56,6 +75,33 @@ struct FairnessGovernor::Impl {
       }
     }
     return best;
+  }
+
+  /// Forgets all dynamic evidence and the fences that belong to it.
+  void drop_evidence() {
+    staged.clear();
+    ingested.clear();
+    ingested_order.clear();
+    publisher_sequences.clear();
+  }
+
+  /// Keeps the accounting that still describes governed subjects; drops entries
+  /// whose subject generation does not exist in the installed policy.
+  void drop_ungoverned_accounting() {
+    std::unordered_map<std::uint64_t, SubjectGeneration> governed;
+    governed.reserve(policy.subjects.size() * 2 + 1);
+    for (const Subject& subject : policy.subjects) {
+      governed.emplace(subject.id.value(), subject.generation);
+    }
+    std::vector<SubjectAccounting> kept;
+    kept.reserve(accounting.subjects.size());
+    for (const SubjectAccounting& entry : accounting.subjects) {
+      const auto subject = governed.find(entry.id.value());
+      if (subject != governed.end() && subject->second == entry.generation) {
+        kept.push_back(entry);
+      }
+    }
+    accounting.subjects = std::move(kept);
   }
 
   [[nodiscard]] Status commit_accounting() {
@@ -72,11 +118,11 @@ struct FairnessGovernor::Impl {
     return Status::success();
   }
 
-  [[nodiscard]] Status commit_policy() {
+  [[nodiscard]] Status commit_policy(const FairnessPolicy& candidate) {
     if (!store) {
       return Status::success();
     }
-    const ByteBuffer payload = codec::encode_policy(policy);
+    const ByteBuffer payload = codec::encode_policy(candidate);
     const Status status = store->commit(RecordKind::Policy, policy_record_generation,
                                         policy_record_generation + 1, payload, incarnation);
     if (!status.ok()) {
@@ -92,7 +138,11 @@ FairnessGovernor::~FairnessGovernor() = default;
 
 const Incarnation& FairnessGovernor::incarnation() const noexcept { return impl_->incarnation; }
 const RecoveryReport& FairnessGovernor::recovery() const noexcept { return impl_->recovery; }
-FabricEpoch FairnessGovernor::epoch() const noexcept { return impl_->epoch; }
+
+FabricEpoch FairnessGovernor::epoch() const noexcept {
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  return impl_->epoch;
+}
 
 FairnessPolicyGeneration FairnessGovernor::policy_generation() const noexcept {
   std::lock_guard<std::mutex> guard(impl_->mutex);
@@ -147,9 +197,7 @@ std::uint32_t FairnessGovernor::staged_snapshot_count() const {
 
 void FairnessGovernor::clear_staged() {
   std::lock_guard<std::mutex> guard(impl_->mutex);
-  impl_->staged.clear();
-  impl_->ingested.clear();
-  impl_->publisher_sequences.clear();
+  impl_->drop_evidence();
 }
 
 Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorConfig& config) {
@@ -203,6 +251,13 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
       policy_notes.backup_recovered || accounting_notes.backup_recovered;
   impl->recovery.corruption_detected =
       policy_notes.corruption_detected || accounting_notes.corruption_detected;
+  // A store that another governor is writing is intact and can be opened later.
+  if (policy_recovery.code() == StatusCode::Busy) {
+    return policy_recovery;
+  }
+  if (accounting_recovery.code() == StatusCode::Busy) {
+    return accounting_recovery;
+  }
   if (!policy_recovery.ok() || !accounting_recovery.ok()) {
     impl->recovery.corruption_detected = true;
     impl->recovery.detail = "recovery could not establish a committed record";
@@ -210,6 +265,9 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
   }
 
   // --- Policy ---------------------------------------------------------------
+  // The configured policy is made durable only after the durable accounting has
+  // been checked against it, so that a refused open leaves the store unchanged.
+  bool install_configured = false;
   const LoadedRecord policy_record = impl->store->load(RecordKind::Policy);
   if (policy_record.present) {
     if (!policy_record.ok()) {
@@ -235,7 +293,9 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
     if (durable_policy.generation > impl->policy.generation) {
       // A committed policy is never silently rolled back to an older one.
       impl->policy = durable_policy;
-      impl->epoch = durable_policy.epoch;
+      if (durable_policy.epoch.value() > impl->epoch.value()) {
+        impl->epoch = durable_policy.epoch;
+      }
       impl->recovery.policy_loaded = true;
     } else if (durable_policy.generation == impl->policy.generation) {
       if (codec::policy_digest(durable_policy) != codec::policy_digest(impl->policy)) {
@@ -244,20 +304,17 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
       }
       impl->recovery.policy_loaded = true;
     } else {
-      // Configured policy is newer: install it durably before serving.
-      const Status committed = impl->commit_policy();
-      if (!committed.ok()) {
-        return committed;
+      // Configured policy is newer: install it durably before serving, under
+      // the same epoch fence as install_policy().
+      if (impl->policy.epoch.value() < durable_policy.epoch.value()) {
+        return Status(StatusCode::StaleEpoch,
+                      "configured policy epoch is behind the durable policy epoch");
       }
-      impl->recovery.policy_committed = true;
+      install_configured = true;
     }
   } else {
     impl->recovery.policy_code = StatusCode::NotFound;
-    const Status committed = impl->commit_policy();
-    if (!committed.ok()) {
-      return committed;
-    }
-    impl->recovery.policy_committed = true;
+    install_configured = true;
   }
   impl->accounting.policy_id = impl->policy.id;
   impl->accounting.policy_generation = impl->policy.generation;
@@ -280,6 +337,19 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
       impl->recovery.corruption_detected = true;
       return Status(decoded.code(), "durable accounting record failed validation");
     }
+    if (durable_accounting.policy_id != impl->policy.id) {
+      return Status(StatusCode::Conflict,
+                    "durable accounting belongs to another policy identity");
+    }
+    if (durable_accounting.policy_generation > impl->policy.generation) {
+      // A policy is always durable before the accounting that names it.
+      return Status(StatusCode::RecoveryRequired,
+                    "durable accounting names a newer policy generation than the store holds");
+    }
+    if (install_configured && impl->policy.epoch.value() < durable_accounting.epoch.value()) {
+      return Status(StatusCode::StaleEpoch,
+                    "configured policy epoch is behind the durable fabric epoch");
+    }
     impl->accounting_record_generation = accounting_record.generation;
     impl->accounting = std::move(durable_accounting);
     impl->recovery.accounting_loaded = true;
@@ -292,27 +362,22 @@ Result<std::unique_ptr<FairnessGovernor>> FairnessGovernor::open(const GovernorC
       // A committed epoch is never rolled back either.
       impl->epoch = impl->accounting.epoch;
     }
-    // Keep the accounting that still describes governed subjects; drop entries
-    // whose subject generation no longer exists in the policy.
-    std::vector<SubjectAccounting> kept;
-    kept.reserve(impl->accounting.subjects.size());
-    for (SubjectAccounting& entry : impl->accounting.subjects) {
-      const Subject* subject = impl->policy.find_subject(entry.id);
-      if (subject != nullptr && subject->generation == entry.generation) {
-        kept.push_back(std::move(entry));
-      }
-    }
-    impl->accounting.subjects = std::move(kept);
+    impl->drop_ungoverned_accounting();
     impl->accounting.policy_id = impl->policy.id;
     impl->accounting.policy_generation = impl->policy.generation;
     impl->accounting.epoch = impl->epoch;
   } else {
     impl->recovery.accounting_code = StatusCode::NotFound;
   }
+  if (install_configured) {
+    const Status committed = impl->commit_policy(impl->policy);
+    if (!committed.ok()) {
+      return committed;
+    }
+    impl->recovery.policy_committed = true;
+  }
   // Dynamic evidence is never restored and never grants liveness.
-  impl->staged.clear();
-  impl->ingested.clear();
-  impl->publisher_sequences.clear();
+  impl->drop_evidence();
   impl->recovery.evidence_authority_restored = false;
   impl->recovery.publisher_authority_restored = false;
   impl->recovery.detail = impl->recovery.foreign_incarnation
@@ -350,30 +415,26 @@ Status FairnessGovernor::install_policy(FairnessPolicy policy) {
   if (policy.epoch.value() < impl_->epoch.value()) {
     return Status(StatusCode::StaleEpoch, "policy epoch is behind the fabric epoch");
   }
-  const FairnessPolicy previous_policy = impl_->policy;
-  const FabricEpoch previous_epoch = impl_->epoch;
+  // Nothing in memory changes before the policy is durable: a refused
+  // installation keeps the staged evidence and its fences.
+  const Status committed = impl_->commit_policy(policy);
+  if (!committed.ok()) {
+    return committed;
+  }
   const bool epoch_advanced = policy.epoch.value() > impl_->epoch.value();
   impl_->policy = std::move(policy);
   if (epoch_advanced) {
     impl_->epoch = impl_->policy.epoch;
-    impl_->staged.clear();
-    impl_->ingested.clear();
-    impl_->publisher_sequences.clear();
+    impl_->drop_evidence();
   }
   impl_->accounting.policy_generation = impl_->policy.generation;
   impl_->accounting.epoch = impl_->epoch;
-  const Status committed = impl_->commit_policy();
-  if (!committed.ok()) {
-    impl_->policy = previous_policy;
-    impl_->epoch = previous_epoch;
-    impl_->accounting.policy_generation = previous_policy.generation;
-    impl_->accounting.epoch = previous_epoch;
-    return committed;
-  }
-  const Status accounting_committed = impl_->commit_accounting();
-  if (!accounting_committed.ok()) {
-    return accounting_committed;
-  }
+  impl_->drop_ungoverned_accounting();
+  // The policy record alone decides the installation. open() derives the same
+  // generation, epoch and governed subjects from it when the accounting record
+  // is still the previous one, so a failure here must not report the installed
+  // policy as refused; the next commit writes the accounting again.
+  (void)impl_->commit_accounting();
   return Status::success();
 }
 
@@ -385,18 +446,14 @@ Status FairnessGovernor::advance_epoch(FabricEpoch next_epoch) {
   if (!next_epoch.valid() || next_epoch.value() <= impl_->epoch.value()) {
     return Status(StatusCode::StaleEpoch, "epoch must strictly advance");
   }
-  const FabricEpoch previous = impl_->epoch;
-  impl_->epoch = next_epoch;
   impl_->accounting.epoch = next_epoch;
-  impl_->staged.clear();
-  impl_->ingested.clear();
-  impl_->publisher_sequences.clear();
   const Status committed = impl_->commit_accounting();
   if (!committed.ok()) {
-    impl_->epoch = previous;
-    impl_->accounting.epoch = previous;
+    impl_->accounting.epoch = impl_->epoch;
     return committed;
   }
+  impl_->epoch = next_epoch;
+  impl_->drop_evidence();
   return Status::success();
 }
 
@@ -439,14 +496,21 @@ Result<IngestResult> FairnessGovernor::ingest_evidence(EvidenceSnapshot snapshot
 
   const std::uint64_t pkey = publisher_key(snapshot.producer);
   const auto sequence = impl_->publisher_sequences.find(pkey);
-  if (sequence != impl_->publisher_sequences.end() && snapshot.sequence < sequence->second) {
+  if (sequence != impl_->publisher_sequences.end() && snapshot.sequence < sequence->second.highest) {
     return Status(StatusCode::SequenceViolation, "evidence sequence went backwards");
   }
 
   const auto staged_entry = impl_->staged.find(snapshot.window.value());
-  if (staged_entry != impl_->staged.end() &&
-      snapshot.generation <= staged_entry->second.generation) {
-    return Status(StatusCode::StaleGeneration, "a newer snapshot for this window is already staged");
+  if (staged_entry != impl_->staged.end()) {
+    // The generation of the window decides first: a snapshot of a superseded
+    // window generation never replaces one of the current generation.
+    const EvidenceSnapshot& held = staged_entry->second;
+    if (snapshot.window_generation < held.window_generation ||
+        (snapshot.window_generation == held.window_generation &&
+         snapshot.generation <= held.generation)) {
+      return Status(StatusCode::StaleGeneration,
+                    "a newer snapshot for this window is already staged");
+    }
   }
 
   IngestResult result;
@@ -457,22 +521,26 @@ Result<IngestResult> FairnessGovernor::ingest_evidence(EvidenceSnapshot snapshot
   result.observation_count = static_cast<std::uint32_t>(snapshot.observations.size());
 
   impl_->ingested.emplace(key, digest);
-  if (sequence == impl_->publisher_sequences.end()) {
-    impl_->publisher_sequences.emplace(pkey, snapshot.sequence);
-  } else {
-    sequence->second = std::max(sequence->second, snapshot.sequence);
-  }
+  impl_->ingested_order.push_back(key);
+  ++impl_->arrivals;
+  impl_->publisher_sequences[pkey] = PublisherFence{snapshot.sequence, impl_->arrivals};
   impl_->staged[snapshot.window.value()] = std::move(snapshot);
 
   while (impl_->staged.size() > impl_->config.limits.max_staged_snapshots) {
     impl_->staged.erase(impl_->staged.begin());
   }
-  while (impl_->ingested.size() > static_cast<std::size_t>(impl_->config.limits.max_staged_snapshots) *
-                                      4u) {
-    impl_->ingested.erase(impl_->ingested.begin());
+  // The history of identities reaches back max_history_windows and never drops
+  // one that can still be staged.
+  const std::size_t history = std::max(impl_->config.limits.max_history_windows,
+                                       impl_->config.limits.max_staged_snapshots);
+  while (impl_->ingested_order.size() > history) {
+    impl_->ingested.erase(impl_->ingested_order.front());
+    impl_->ingested_order.pop_front();
   }
-  while (impl_->publisher_sequences.size() > 1024u) {
-    impl_->publisher_sequences.erase(impl_->publisher_sequences.begin());
+  if (impl_->publisher_sequences.size() > kMaxPublisherFences) {
+    impl_->publisher_sequences.erase(std::min_element(
+        impl_->publisher_sequences.begin(), impl_->publisher_sequences.end(),
+        [](const auto& a, const auto& b) { return a.second.last_arrival < b.second.last_arrival; }));
   }
   return result;
 }
@@ -483,10 +551,14 @@ AuthorityVector FairnessGovernor::live_authority(const EvaluationRequest& reques
   authority.policy_id = impl_->policy.id;
   authority.policy_generation = impl_->policy.generation;
   authority.epoch = impl_->epoch;
-  authority.evidence_id = request.evidence_id;
-  authority.evidence_generation = request.evidence_generation;
   authority.window = request.window;
-  authority.window_generation = request.window_generation;
+  // Only staged evidence is live: a window without any names none.
+  const auto staged_entry = impl_->staged.find(request.window.value());
+  if (staged_entry != impl_->staged.end()) {
+    authority.evidence_id = staged_entry->second.id;
+    authority.evidence_generation = staged_entry->second.generation;
+    authority.window_generation = staged_entry->second.window_generation;
+  }
   authority.accounting_generation = impl_->accounting.generation;
   authority.governor = impl_->incarnation;
   authority.request_id = request.request_id;
@@ -544,11 +616,26 @@ Status FairnessGovernor::commit(const FairnessDecision& decision) {
       decision.authority.window.value() <= impl_->accounting.last_window.value()) {
     return Status(StatusCode::StaleGeneration, "service window was already committed");
   }
+  const auto staged_entry = impl_->staged.find(decision.authority.window.value());
+  if (staged_entry == impl_->staged.end()) {
+    return Status(StatusCode::EvidenceMissing, "no evidence is staged for the decision's window");
+  }
+  if (staged_entry->second.id != decision.authority.evidence_id ||
+      staged_entry->second.generation != decision.authority.evidence_generation ||
+      staged_entry->second.window_generation != decision.authority.window_generation) {
+    return Status(StatusCode::StaleEvidence, "decision was taken against superseded evidence");
+  }
   if (decision.subjects.size() != impl_->policy.subjects.size()) {
     return Status(StatusCode::Conflict, "decision does not cover the installed policy population");
   }
   if (codec::decision_digest(decision) != decision.content_digest) {
     return Status(StatusCode::Conflict, "decision content digest does not match its contents");
+  }
+  // A decision without authority over any subject has no accounting effect; if
+  // it were committed, it would only use up the window.
+  if (std::none_of(decision.subjects.begin(), decision.subjects.end(),
+                   [](const SubjectFairnessState& state) { return state.has_authority; })) {
+    return Status(StatusCode::AuthorityMismatch, "decision carries no authority for any subject");
   }
   const std::uint64_t augment_declared = decision.correction.augment_units;
   if (augment_declared != decision.correction.reduce_units) {
@@ -669,13 +756,11 @@ Status FairnessGovernor::commit(const FairnessDecision& decision) {
 }
 
 Status FairnessGovernor::shutdown() {
-  if (impl_->stopping.exchange(true, std::memory_order_acq_rel)) {
-    return Status::success();
-  }
+  // Every caller returns only after the store has been released, also the one
+  // that finds another shutdown under way.
+  impl_->stopping.store(true, std::memory_order_release);
   std::lock_guard<std::mutex> guard(impl_->mutex);
-  impl_->staged.clear();
-  impl_->ingested.clear();
-  impl_->publisher_sequences.clear();
+  impl_->drop_evidence();
   impl_->store.reset();
   return Status::success();
 }

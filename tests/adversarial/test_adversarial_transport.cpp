@@ -2,6 +2,8 @@
 // Copyright 2026 Summon Software Labs.
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>
+#include <chrono>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -75,6 +77,19 @@ FrameHeader header_for(FrameKind kind, FabricEpoch epoch, std::uint64_t publishe
   return header;
 }
 
+/// The server counts on its own thread. Waits until `condition` holds; the bound
+/// only ends a run in which it never does.
+bool eventually(const std::function<bool()>& condition) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (!condition()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
 }  // namespace
 
 FG_TEST(adversarial_transport, garbage_bytes_are_rejected_and_the_server_survives) {
@@ -111,9 +126,8 @@ FG_TEST(adversarial_transport, garbage_bytes_are_rejected_and_the_server_survive
   FG_CHECK(ack.accepted());
   client.value()->close();
 
-  const LinkStats stats = fixture->server->stats();
-  FG_CHECK(stats.frames_rejected > 0);
-  FG_CHECK(stats.connections_accepted >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().frames_rejected > 0; }));
+  FG_CHECK(fixture->server->stats().connections_accepted >= 1);
   fixture->stop();
   FG_CHECK_EQ(fixture->governor->staged_snapshot_count(), 0u);
   (void)fixture->governor->shutdown();
@@ -135,7 +149,7 @@ FG_TEST(adversarial_transport, a_stale_epoch_handshake_is_refused) {
   FG_CHECK(!client.ok());
   FG_CHECK_EQ(client.code(), StatusCode::StaleEpoch);
   FG_CHECK_EQ(ack.code, StatusCode::StaleEpoch);
-  FG_CHECK(fixture->server->stats().handshakes_rejected >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().handshakes_rejected >= 1; }));
   fixture->stop();
   (void)fixture->governor->shutdown();
 }
@@ -151,7 +165,7 @@ FG_TEST(adversarial_transport, a_handshake_without_an_incarnation_is_refused) {
   ByteBuffer response;
   FG_CHECK_OK(raw_send("127.0.0.1", fixture->server->port(), encode_frame(header, ByteBuffer{}),
                        &response, 1));
-  FG_CHECK(fixture->server->stats().handshakes_rejected >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().handshakes_rejected >= 1; }));
   fixture->stop();
   (void)fixture->governor->shutdown();
 }
@@ -171,8 +185,7 @@ FG_TEST(adversarial_transport, a_corrupted_frame_checksum_is_rejected) {
   frame[payload_start] ^= 0xFF;
   ByteBuffer response;
   (void)raw_send("127.0.0.1", fixture->server->port(), frame, &response, 1);
-  const LinkStats stats = fixture->server->stats();
-  FG_CHECK(stats.checksum_failures >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().checksum_failures >= 1; }));
   FG_CHECK_EQ(fixture->governor->staged_snapshot_count(), 0u);
   fixture->stop();
   (void)fixture->governor->shutdown();
@@ -188,7 +201,7 @@ FG_TEST(adversarial_transport, an_oversized_declared_length_is_rejected_before_a
   store_le<std::uint32_t>(frame.data() + 12, 0xFFFFFFFFu);
   ByteBuffer response;
   (void)raw_send("127.0.0.1", fixture->server->port(), frame, &response, 1);
-  FG_CHECK(fixture->server->stats().oversized_frames >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().oversized_frames >= 1; }));
   fixture->stop();
   (void)fixture->governor->shutdown();
 }
@@ -207,7 +220,7 @@ FG_TEST(adversarial_transport, a_truncated_frame_leaves_the_server_healthy) {
   frame.resize(kFrameHeaderSize + 3);
   ByteBuffer response;
   (void)raw_send("127.0.0.1", fixture->server->port(), frame, &response, 1);
-  FG_CHECK(fixture->server->stats().frames_rejected >= 1);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().frames_rejected >= 1; }));
   FG_CHECK_EQ(fixture->governor->staged_snapshot_count(), 0u);
 
   // A correct publisher is still served afterwards.
@@ -304,7 +317,7 @@ FG_TEST(adversarial_transport, a_skipped_and_a_replayed_sequence_are_rejected) {
     session->close();
   }
 
-  FG_CHECK(fixture->server->stats().sequence_violations >= 2);
+  FG_CHECK(eventually([&]() { return fixture->server->stats().sequence_violations >= 2; }));
   fixture->stop();
   (void)fixture->governor->shutdown();
 }
@@ -330,8 +343,8 @@ FG_TEST(adversarial_transport, a_peer_that_never_speaks_is_dropped_by_its_idle_b
   raw.value()->close();
   // The abandoned connection is counted as exactly that, not as a rejected
   // handshake and not as accepted evidence.
+  FG_CHECK(eventually([&]() { return fixture->server->stats().connections_idle_dropped >= 1; }));
   FG_CHECK_EQ(fixture->server->stats().handshakes_rejected, 0u);
-  FG_CHECK(fixture->server->stats().connections_idle_dropped >= 1);
   FG_CHECK_EQ(fixture->governor->staged_snapshot_count(), 0u);
   fixture->stop();
   (void)fixture->governor->shutdown();

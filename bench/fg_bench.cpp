@@ -7,12 +7,14 @@
 // network, NIC, switch, DPU, or link. The numbers are completed evaluation
 // throughput, not enqueue latency.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "fairness_governor/fairness_governor.hpp"
@@ -153,12 +155,14 @@ Measurement measure(const SyntheticPopulation& population, std::uint64_t iterati
   context.last_committed_window = ServiceWindowId::none();
 
   // Warm up so the measurement reflects steady-state completed work.
+  std::uint64_t expected_digest = 0;
   for (int i = 0; i < 8; ++i) {
     Result<FairnessDecision> warm = evaluate_fairness(context);
     if (!warm.ok()) {
       std::cerr << "benchmark evaluation failed: " << warm.status().to_string() << "\n";
       std::exit(1);
     }
+    expected_digest = warm.value().content_digest;
   }
 
   Measurement measurement;
@@ -168,6 +172,10 @@ Measurement measure(const SyntheticPopulation& population, std::uint64_t iterati
     Result<FairnessDecision> decision = evaluate_fairness(context);
     if (!decision.ok()) {
       std::cerr << "benchmark evaluation failed: " << decision.status().to_string() << "\n";
+      std::exit(1);
+    }
+    if (decision.value().content_digest != expected_digest) {
+      std::cerr << "identical input produced two different decisions\n";
       std::exit(1);
     }
     digest ^= decision.value().content_digest + 0x9E3779B97F4A7C15ULL + (digest << 6) + (digest >> 2);
@@ -186,15 +194,29 @@ Measurement measure(const SyntheticPopulation& population, std::uint64_t iterati
 
 int main(int argc, char** argv) {
   std::uint64_t iterations = 2000;
+  bool iterations_given = false;
   bool quick = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument == "--iterations" && i + 1 < argc) {
-      iterations = std::strtoull(argv[++i], nullptr, 10);
+      const std::string text = argv[++i];
+      const char* const end = text.data() + text.size();
+      const auto result = std::from_chars(text.data(), end, iterations);
+      if (result.ec != std::errc{} || result.ptr != end || iterations == 0 ||
+          iterations > 1000000000) {
+        std::cerr << "--iterations requires a number from 1 to 1000000000: " << text << "\n";
+        return 2;
+      }
+      iterations_given = true;
     } else if (argument == "--quick") {
       quick = true;
-      iterations = 200;
+    } else {
+      std::cerr << "unknown or incomplete option: " << argument << "\n";
+      return 2;
     }
+  }
+  if (quick && !iterations_given) {
+    iterations = 200;
   }
 
   std::cout << "Fairness Governor " << version_string()
@@ -232,5 +254,10 @@ int main(int argc, char** argv) {
     }
   }
   std::cout << "digest-stable across iterations: yes (content digest is deterministic)\n";
+  std::cout.flush();
+  if (!std::cout || std::ferror(stdout) != 0) {
+    std::cerr << "the results could not be written\n";
+    return 1;
+  }
   return 0;
 }

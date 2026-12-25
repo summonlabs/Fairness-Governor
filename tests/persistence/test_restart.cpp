@@ -74,7 +74,10 @@ FG_TEST(restart, accounting_survives_a_restart_and_keeps_closing) {
                    static_cast<std::int64_t>(state.served_units);
       }
     }
-    deficit_after_first = governor->accounting().find(SubjectId::from_value(1))->cumulative_deficit;
+    const FairnessAccounting accounting = governor->accounting();
+    const SubjectAccounting* first = accounting.find(SubjectId::from_value(1));
+    FG_CHECK(first != nullptr);
+    deficit_after_first = first->cumulative_deficit;
     FG_CHECK(deficit_after_first > 0);
     FG_CHECK_OK(governor->shutdown());
   }

@@ -12,6 +12,8 @@
 
 namespace fairness_governor::fsutil {
 
+/// False only when the path is known to be missing. A path that cannot be
+/// examined counts as existing, so unreadable state is never taken for absent.
 [[nodiscard]] bool exists(const std::string& path);
 [[nodiscard]] bool is_directory(const std::string& path);
 [[nodiscard]] Status ensure_directory(const std::string& path);
@@ -40,6 +42,25 @@ Status remove_file(const std::string& path) noexcept;
 /// the same reason as remove_file: the durability guarantee comes from the
 /// atomic replace plus FlushFileBuffers/fsync of the record itself.
 Status sync_directory(const std::string& path) noexcept;
+
+/// Exclusive ownership of a lock file, across threads and processes. The
+/// operating system releases it when its holder ends, however it ends.
+class FileLock {
+ public:
+  /// Waits a bounded time for another holder, then fails with Busy.
+  [[nodiscard]] static Result<FileLock> acquire(const std::string& path);
+
+  FileLock(FileLock&& other) noexcept;
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+  FileLock& operator=(FileLock&&) = delete;
+  ~FileLock();
+
+ private:
+  explicit FileLock(std::intptr_t handle) noexcept : handle_(handle) {}
+
+  std::intptr_t handle_;
+};
 
 /// Returns a process-unique token used to name temporary files.
 [[nodiscard]] std::uint64_t process_token() noexcept;

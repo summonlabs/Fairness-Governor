@@ -10,19 +10,6 @@
 using namespace fairness_governor;
 using namespace fgtest;
 
-namespace {
-
-Result<std::unique_ptr<FairnessGovernor>> open_fixture(FairnessPolicy policy,
-                                                       const std::string& store) {
-  GovernorConfig config;
-  config.policy = std::move(policy);
-  config.epoch = config.policy.epoch;
-  config.store_path = store;
-  return FairnessGovernor::open(config);
-}
-
-}  // namespace
-
 FG_TEST(lifecycle, in_memory_governor_evaluates_and_commits) {
   const FairnessPolicy policy = starvation_policy();
   Result<std::unique_ptr<FairnessGovernor>> opened =
